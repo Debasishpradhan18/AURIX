@@ -1,9 +1,6 @@
-# AURIX — Windows Desktop Voice Agent (M0–M2 MVP)
+# AURIX — Windows Desktop Voice Agent (M4 Screen Vision & Desktop Interaction)
 
-**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent built in Python around the Gemini Live API (`google-genai`), `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), and an independent local policy/verification layer.
-
-> **Current Stage:** M0–M2 MVP (stabilized echo-safe voice session + 3 bounded, allowlisted local tools).  
-> **Scope Note:** Advanced UI, browser automation, screen vision, persistent memory, and workflow learning are intentionally deferred until M1/M2 acceptance tests pass on real hardware.
+**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, and an independent local policy and verification engine.
 
 ---
 
@@ -11,26 +8,47 @@
 
 ```text
 AURIX/
-  AGENTS.md                        # Workspace engineering rules
-  AURIX_PROJECT_REPORT.md          # Project requirements & technical specification
-  main.py                          # CLI entry point (voice + text fallback + device/duplex flags)
-  requirements.txt                 # google-genai, sounddevice, python-dotenv, numpy, webrtcvad-wheels
-  .env.example                     # Local environment placeholder template
-  .gitignore                       # Excludes .venv, .env, workspace/, __pycache__
+  AGENTS.md                         # Workspace engineering rules
+  AURIX_PROJECT_REPORT.md           # Project requirements & technical specification
+  main.py                           # CLI entry point (voice + text fallback + device/duplex flags)
+  requirements.txt                  # Runtime dependencies
+  .env.example                      # Local environment placeholder template
+  .gitignore                        # Excludes .venv, .env, workspace/, __pycache__
   aurix/
     __init__.py
-    config.py                      # Environment configuration & safe validation
-    security.py                    # Allowlists, path canonicalization, junction/reserved-name checks
-    actions.py                     # Bounded tool handlers (open_app, get_local_time, create_note)
-    controller.py                  # Task lifecycle state, timeouts, idempotency, local cancellation
-    dsp.py                         # 24->16 kHz speaker reference, NLMS AEC, noise suppression, WebRTC VAD
-    audio.py                       # 16 kHz/24 kHz PCM I/O, device selection, AudioState, duplex gating
-    live.py                        # Gemini Live adapter, echo-safe streaming, barge-in, tool dispatch
+    config.py                       # Environment configuration & safe validation
+    security.py                     # Allowlists, path canonicalization, URL/folder/shell guardrails
+    actions.py                      # Core ActionResult contract and legacy note/time handlers
+    controller.py                   # Task lifecycle state, timeouts, idempotency, local cancellation
+    dsp.py                          # 24->16 kHz speaker reference, NLMS AEC, noise suppression, WebRTC VAD
+    audio.py                        # 16 kHz/24 kHz PCM I/O, device selection, AudioState, duplex gating
+    live.py                         # Gemini Live adapter, echo-safe streaming, barge-in, tool dispatch
+    vision/
+      __init__.py
+      screen_capture.py             # M4.1 DPI-aware multi-monitor in-memory screen capture
+      analyzer.py                   # M4.2 Multimodal Gemini screen analysis + secret scrubbing
+      ui_recognition.py             # M4.3 Windows UI Automation + visual fallback recognition
+    tools/
+      __init__.py
+      registry.py                   # Modular schema-driven ToolRegistry for Gemini Live
+      windows_apps.py               # Windows app discovery, verified launch, Win32 window control
+      system_tools.py               # Master volume (pycaw), folders, file search, screenshots, sysinfo
+      browser_tools.py              # Playwright Chrome/Edge/Brave tabs, Google search, visible UI interaction
+      youtube_tools.py              # YouTube search, autoplay handling, verified media playback control
+      desktop_interaction.py        # M4.4/M4.5 Observe-Act-Verify Win32 SendInput + UIA interaction
+      builtin.py                    # Default M4 tool registration factory (19 tools)
   tests/
-    test_actions.py                # Offline tests for tools and workspace boundary enforcement
-    test_controller.py             # Offline tests for policy, idempotency, timeouts, cancellation
-    test_live_and_audio.py         # Offline tests for audio bounds, mute privacy, Live dispatch
-    test_audio_echo_and_vad.py     # Regression tests for AEC, double-talk, VAD, NS, devices, duplexing
+    test_actions.py                 # Core local action & boundary checks
+    test_controller.py              # Policy, idempotency, timeouts, cancellation tests
+    test_live_and_audio.py          # Audio buffer bounds, mute privacy, Live dispatch tests
+    test_audio_echo_and_vad.py      # AEC, double-talk, VAD, noise suppression, duplex tests
+    test_m3_execution_engine.py     # M3 app, browser, YouTube, system, and security tests
+    test_app_discovery_and_launch.py # Store AppIDs, StartApps, Start Menu, Registry, fuzzy match tests
+    test_m4_1_screen_capture.py     # M4.1 screen capture tests
+    test_m4_2_vision_analyzer.py    # M4.2 multimodal vision tests
+    test_m4_3_ui_recognition.py     # M4.3 UIA & visual fallback tests
+    test_m4_4_and_m4_5_interaction.py # M4.4/M4.5 desktop interaction & Observe-Act-Verify tests
+    test_m4_6_acceptance_and_voice.py # M4.6 end-to-end mocked voice & 10 acceptance scenarios
 ```
 
 ---
@@ -44,14 +62,20 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-2. Create your local `.env` file from `.env.example` (never commit `.env` or share keys):
+2. Optional: if neither Google Chrome, Microsoft Edge, nor Brave is installed and you want Playwright's bundled Chromium fallback:
+
+```powershell
+.\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+3. Create your local `.env` from `.env.example` (never commit `.env` or share keys):
 
 ```powershell
 Copy-Item .env.example .env
-# Edit .env locally to set your GEMINI_API_KEY and optional audio device / duplex settings
+# Edit .env locally to set GEMINI_API_KEY and optional audio/browser settings
 ```
 
-3. List your Windows microphone and speaker devices and verify configuration:
+4. Check audio devices and configuration without connecting to the cloud:
 
 ```powershell
 .\.venv\Scripts\python.exe main.py --list-devices
@@ -60,72 +84,87 @@ Copy-Item .env.example .env
 
 ---
 
-## Audio Modes, Echo Cancellation & Interruption Behavior
+## Capabilities (19 Registered Tools)
 
-AURIX supports three configurable duplex modes via `AURIX_DUPLEX_MODE` (or `--duplex`):
+Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) with schema and policy validation:
 
-1. **`half_duplex` (default — recommended for laptop speakers):**
-   * Temporarily pauses microphone transmission while AURIX's speaker buffer is playing (plus a configurable `AURIX_SPEECH_HOLD_MS=350` acoustic tail holdover), sending `audio_stream_end=True` cleanly when playback begins.
-   * Prevents AURIX from hearing its own voice and interrupting itself on open speakers or Bluetooth headsets with variable latency.
-   * **Limitation:** Because the microphone is paused while AURIX speaks, **spoken barge-in is disabled during playback** in `half_duplex` mode; use `/stop` in the terminal (or switch to `full_duplex` / `auto` with headphones) to interrupt mid-sentence.
-2. **`auto`:**
-   * Runs the `AudioProcessorPipeline` (24→16 kHz far-end playback reference, cross-correlation delay alignment + NLMS adaptive echo cancellation with double-talk detection, spectral noise suppression, and WebRTC VAD).
-   * Automatically engages half-duplex gating during playback when AEC has not yet converged or Echo Return Loss Enhancement (ERLE) is below 6 dB, and allows full-duplex spoken barge-in once AEC is reliably cancelling echo.
-3. **`full_duplex`:**
-   * Continuously runs AEC + noise suppression + WebRTC VAD during playback.
-   * Suppresses pure echo/silence frames while speaking and triggers local `INTERRUPTED` playback cancellation when sustained near-end user speech (double-talk) is detected.
-
-**Audio States:** `IDLE`, `LISTENING`, `THINKING`, `SPEAKING`, `INTERRUPTED`, and `MUTED`.
+* **Application & Window Control ([aurix/tools/windows_apps.py](file:///d:/AURIX/aurix/tools/windows_apps.py)):**
+  * `list_installed_apps` — Discover installed Windows apps across Microsoft Store (`Get-StartApps` AppUserModelIDs), Start Menu `.lnk` shortcuts, Windows Registry (`App Paths` and `Uninstall`), and custom directories (`AURIX_APP_DIRS`), with automatic TTL/miss cache refresh and dangerous shell/admin binaries blocked.
+  * `open_app` — Case-insensitive and fuzzy app matching, safe launching (including `explorer.exe shell:AppsFolder\<AppID>` for Store apps), visible-window launch verification, clear `APP_NOT_INSTALLED` vs `APP_NOT_DISCOVERED` vs `LAUNCH_FAILED` reporting, and official web version offers (`official_web_url`) when desktop apps are unavailable.
+  * `manage_window` — `list`, `focus`, `minimize`, `maximize`, `restore`, or `close` (closing requires explicit confirmation).
+* **Browser Control (`aurix/tools/browser_tools.py`):**
+  * `browser_open_url` — Open validated `http://`/`https://` URLs in Chrome, Edge, or Brave via Playwright.
+  * `browser_search_google` — Search Google and extract top visible titles/URLs (marked as `[UNTRUSTED_DATA]`).
+  * `browser_manage_tabs` — `list`, `new`, `switch`, `close` tabs.
+  * `browser_interact` — `click`, `type`, `press_key`, `scroll`, `read_text` on visible elements (sensitive actions require confirmation).
+* **YouTube & Media Control (`aurix/tools/youtube_tools.py`):**
+  * `youtube_play` — Search YouTube, select best result, handle autoplay restrictions, and verify `<video>` time progression.
+  * `youtube_control` — `pause`, `resume`, `mute`, `unmute`, `volume`, `next`, `status` with post-action `<video>` verification.
+* **Screen Vision & Desktop UI Interaction (`aurix/vision/*`, `aurix/tools/desktop_interaction.py`):**
+  * `inspect_screen` — Permission-gated, in-memory screen capture (`active_window`, `monitor`, `region`, `full_virtual`) with DPI scaling and Gemini multimodal analysis (`GEMINI_VISION_MODEL=gemini-2.5-flash`), secret/password redaction, and uncertainty reporting.
+  * `inspect_ui_elements` — Inspect accessible UIA controls (buttons, inputs, checkboxes, menus, lists) in the active window without sending screenshots to the cloud (password fields redacted).
+  * `interact_ui` — Observe-Act-Verify desktop interaction (`click`, `double_click`, `right_click`, `type`, `shortcut`, `scroll`, `move`, `select`), preferring Windows UI Automation semantic patterns first and falling back to DPI-aware Win32 `SendInput` coordinates only when needed. Sensitive targets (`send`, `submit`, `pay`, `delete`, `alt+f4`) require explicit confirmation (`confirmed=true`).
+* **System & Workspace Control (`aurix/tools/system_tools.py`, `aurix/actions.py`):**
+  * `control_volume` — Verified Windows master volume (`get`, `set`, `up`, `down`, `mute`, `unmute`) via `pycaw`.
+  * `open_folder` — Open authorized folders (`workspace`, `desktop`, `documents`, `downloads`, `pictures`, `music`, `videos`).
+  * `search_files` — Bounded filename search inside authorized directories (no symlink escapes).
+  * `capture_screenshot` — Save PNG into `workspace/screenshots/` only after explicit user permission (`confirmed=true`).
+  * `get_system_info` — CPU, RAM, disk, and battery metrics via `psutil`.
+  * `get_local_time`, `create_note` — Verified local time and UTF-8 workspace notes without overwriting.
 
 ---
 
-## Usage
+## Audio Modes & Interruption Behavior
 
-### Voice + Text Hybrid Mode
+* **`half_duplex` (default):** Pauses microphone streaming while AURIX's speaker playback + `AURIX_SPEECH_HOLD_MS` (`350` ms) tail is active so AURIX cannot hear or interrupt itself on open speakers. *Limitation:* spoken barge-in is disabled during AI speech in this mode; use `/stop` or switch to `auto`/`full_duplex` with headphones.
+* **`auto`:** Runs 24→16 kHz speaker reference tracking, NLMS acoustic echo cancellation with double-talk freeze, spectral noise suppression, and WebRTC VAD; automatically falls back to half-duplex gating if AEC ERLE is below 6 dB.
+* **`full_duplex`:** Runs AEC + noise suppression + VAD continuously to allow spoken user interruption while AURIX speaks.
+* **Media Playback Mitigation:** When YouTube media starts playing, AURIX raises WebRTC VAD strictness (`aggressiveness=3`) or auto-mutes if `AURIX_MUTE_ON_MEDIA=true` (headphones or `/mute` are still recommended when playing loud music on speakers).
+
+---
+
+## Usage & Local Commands
+
 ```powershell
-# Default half-duplex mode (recommended on speakers)
-.\.venv\Scripts\python.exe main.py
-
-# Select specific mic/speaker by name substring or index, and enable auto/full-duplex AEC
-.\.venv\Scripts\python.exe main.py --input-device "Microphone Array" --output-device "Speakers" --duplex auto
-```
-
-### Text-Only Fallback Mode (no microphone/speaker required)
-```powershell
+.\.venv\Scripts\python.exe main.py --duplex half_duplex
+.\.venv\Scripts\python.exe main.py --duplex auto --browser chrome
 .\.venv\Scripts\python.exe main.py --text-only
 ```
 
-### Local Controls While Running
-Type these commands in the console at any time (even if offline):
-* `/mute` — Mute microphone locally (no audio chunks are sent to the cloud)
-* `/unmute` — Unmute microphone
-* `/stop` — Emergency stop: immediately clears buffered speaker audio and cancels pending/active actions
-* `/status` — Show current audio state, task state, duplex mode, AEC ERLE, and action history count
-* `/quit` (or `Ctrl+C`) — Cleanly close audio devices and exit
-
-### Supported MVP Tools
-1. **`open_app`** — Launches allowlisted Windows apps (`notepad`, `calculator`/`calc`, `explorer`/`file explorer`) without shell execution. Reports `"unverified"` launch attempt unless a window verifier confirms window presence.
-2. **`get_local_time`** — Returns verified local system time, date, and timezone.
-3. **`create_note`** — Writes a UTF-8 `.txt` note inside `workspace/`, refuses duplicates/overwrites, rejects reserved Windows names and path/junction escapes, and reads back the file to verify content.
+Local console commands while running: `/mute`, `/unmute`, `/stop`, `/status`, `/quit`.
 
 ---
 
-## Privacy & Security Boundaries
-* Detected speech audio is streamed to the Google Gemini Live API **only while unmuted** (and not gated by half-duplex playback). Standard API usage/charges apply.
-* Raw audio and conversation transcripts are **not** saved to disk.
-* API keys are never logged or printed (redacted in error messages).
-* Model tool calls are treated as untrusted and validated independently in `aurix/security.py`.
+## Testing & Manual Windows Verification
 
----
-
-## Testing & Verification Status
-
-Run all offline unit and regression tests:
+### Automated Offline Test Suite
+Run all unit and mocked integration tests:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-### Current Verification Coverage
-* **Offline unit & regression tests (mocked cloud, mocked audio streams, synthetic room echo/speech signals):** Covered by `tests/test_actions.py`, `tests/test_controller.py`, `tests/test_live_and_audio.py`, and `tests/test_audio_echo_and_vad.py`.
-* **Manual tests NOT RUN in automated environment:** Live Gemini Live API voice conversation over real Windows microphone/speaker hardware, acoustic room AEC convergence with physical laptop speakers/Bluetooth headsets, and end-to-end latency targets.
+*(Automated tests mock Gemini Live WebSockets, `sounddevice` streams, `pycaw`, Win32 windows, and Playwright pages so they run safely offline without modifying your desktop state.)*
+
+### Manual Windows Acceptance Test Procedure
+With your `GEMINI_API_KEY` configured in local `.env`, run `.\.venv\Scripts\python.exe main.py` (headphones recommended for media tests) and verify each spoken request:
+1. **Open YouTube:** Say *"Open YouTube"* -> verify Chrome/Edge/Brave opens `https://www.youtube.com`.
+2. **Play song:** Say *"Play Believer by Imagine Dragons"* -> verify YouTube searches, opens the video, and audio plays without AURIX looping on its own voice.
+3. **Pause media:** Say *"Pause the music"* -> verify YouTube video pauses and AURIX reports paused status.
+4. **Volume control:** Say *"Increase the volume"* -> verify Windows master volume increases in the Windows Volume Mixer.
+5. **App control:** Say *"Open Calculator and Notepad"* -> verify both launch and appear on the desktop; try *"Minimize Notepad"*.
+6. **Google search:** Say *"Search Google for machine learning tutorials"* -> verify Google results open in the browser.
+7. **Downloads folder:** Say *"Open the Downloads folder"* -> verify File Explorer opens your Downloads directory.
+8. **Emergency stop:** Start a request and type `/stop` -> verify playback clears and ongoing tasks cancel immediately.
+
+### Manual M4 Screen Vision & Desktop Interaction Tests
+1. *"Describe what is currently on my screen"* (grant permission when AURIX asks -> verify active window summary without saving to disk).
+2. *"Read the error displayed in the terminal"* -> verify terminal error is read accurately and flagged as untrusted data.
+3. *"Open Calculator and enter 25 multiplied by 12"* -> verify Calculator opens and computes `300`.
+4. *"Open Notepad and type a short paragraph"* -> verify Notepad opens and text is typed safely.
+5. *"Open YouTube and select the second video"* -> verify second video plays.
+6. *"Open WhatsApp and search for <contact>"* -> verify WhatsApp desktop (or offered web version) searches for the contact.
+7. *"Prepare a WhatsApp message without sending it automatically"* -> verify message is typed in the compose field without sending.
+8. *"Scroll down the active page"* -> verify active page/window scrolls down.
+9. *"Identify and close a safe popup"* -> verify AURIX detects and closes the popup safely.
+10. *"Stop an ongoing computer interaction"* -> type `/stop` or interrupt mid-task and verify immediate cancellation.

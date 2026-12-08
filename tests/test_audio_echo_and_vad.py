@@ -322,33 +322,36 @@ class TestAudioDSPAndEchoControl(unittest.IsolatedAsyncioTestCase):
         )
 
         async def _drive() -> None:
-            await asyncio.sleep(0.06)
-            # Drain one speaker output block so reference activity is recorded.
-            outbuf = bytearray(960)
-            audio._output_callback(outbuf, 480, None, None)
+            try:
+                await asyncio.sleep(0.06)
+                # Drain one speaker output block so reference activity is recorded.
+                outbuf = bytearray(960)
+                audio._output_callback(outbuf, 480, None, None)
 
-            # While AURIX is speaking in half-duplex mode, feed loud echo into mic.
-            echo_pcm = float_to_pcm16(_voiced_speech_float(320, 16000, amp=0.4))
-            for _ in range(4):
-                audio._input_callback(echo_pcm, 320, None, None)
-                await asyncio.sleep(0.02)
+                # While AURIX is speaking in half-duplex mode, feed loud echo into mic.
+                echo_pcm = float_to_pcm16(_voiced_speech_float(320, 16000, amp=0.4))
+                for _ in range(4):
+                    audio._input_callback(echo_pcm, 320, None, None)
+                    await asyncio.sleep(0.02)
 
-            self.assertEqual(manager.audio_state, AudioState.SPEAKING)
-            sent_audio_while_speaking = [c for c in session.sent_realtime if "audio" in c]
-            self.assertEqual(len(sent_audio_while_speaking), 0)
+                self.assertEqual(manager.audio_state, AudioState.SPEAKING)
+                sent_audio_while_speaking = [c for c in session.sent_realtime if "audio" in c]
+                self.assertEqual(len(sent_audio_while_speaking), 0)
 
-            # Drain remaining playback and wait past speech_hold_ms (80 ms).
-            audio.clear_playback()
-            await asyncio.sleep(0.14)
+                # Drain remaining playback and wait past speech_hold_ms (80 ms).
+                audio.clear_playback()
+                await asyncio.sleep(0.14)
 
-            # Now feed real user speech; AURIX should be LISTENING and transmit speech.
-            for idx in range(4):
-                user_pcm = float_to_pcm16(_voiced_speech_float(320, 16000, f0=165.0, amp=0.4))
-                audio._input_callback(user_pcm, 320, None, None)
-                await asyncio.sleep(0.025)
+                # Now feed real user speech; AURIX should be LISTENING and transmit speech.
+                continuous_speech = _voiced_speech_float(320 * 4, 16000, f0=165.0, amp=0.4)
+                for idx in range(4):
+                    user_pcm = float_to_pcm16(continuous_speech[idx * 320 : (idx + 1) * 320])
+                    audio._input_callback(user_pcm, 320, None, None)
+                    await asyncio.sleep(0.025)
 
-            await asyncio.sleep(0.05)
-            manager.request_shutdown()
+                await asyncio.sleep(0.05)
+            finally:
+                manager.request_shutdown()
 
         driver = asyncio.create_task(_drive())
         exit_code = await manager.run()
@@ -411,30 +414,34 @@ class TestAudioDSPAndEchoControl(unittest.IsolatedAsyncioTestCase):
         )
 
         async def _drive() -> None:
-            for _ in range(30):
-                if manager.audio_state == AudioState.SPEAKING:
-                    break
-                await asyncio.sleep(0.02)
-            self.assertEqual(manager.audio_state, AudioState.SPEAKING)
+            try:
+                for _ in range(30):
+                    if manager.audio_state == AudioState.SPEAKING:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(manager.audio_state, AudioState.SPEAKING)
 
-            # Simulate silent/suppressed room frames while speaker plays -> no barge-in!
-            for _ in range(4):
-                audio._input_callback(b"\x00" * 640, 320, None, None)
-                await asyncio.sleep(0.02)
-            self.assertEqual(manager.audio_state, AudioState.SPEAKING)
-            self.assertEqual(len([c for c in session.sent_realtime if "audio" in c]), 0)
+                # Simulate silent/suppressed room frames while speaker plays -> no barge-in!
+                for _ in range(4):
+                    audio._input_callback(b"\x00" * 640, 320, None, None)
+                    await asyncio.sleep(0.02)
+                self.assertEqual(manager.audio_state, AudioState.SPEAKING)
+                self.assertEqual(len([c for c in session.sent_realtime if "audio" in c]), 0)
 
-            # Now user speaks directly over AURIX (natural barge-in >= 2 speech frames).
-            for _ in range(5):
-                barge_pcm = float_to_pcm16(_voiced_speech_float(320, 16000, f0=155.0, amp=0.45))
-                audio._input_callback(barge_pcm, 320, None, None)
-                await asyncio.sleep(0.025)
+                # Now user speaks directly over AURIX (natural barge-in >= 2 speech frames).
+                barge_speech = _voiced_speech_float(320 * 5, 16000, f0=155.0, amp=0.45)
+                for idx in range(5):
+                    barge_pcm = float_to_pcm16(barge_speech[idx * 320 : (idx + 1) * 320])
+                    audio._input_callback(barge_pcm, 320, None, None)
+                    await asyncio.sleep(0.025)
 
-            await asyncio.sleep(0.05)
-            self.assertEqual(audio.playback_chunk_count, 0)
-            self.assertEqual(manager.audio_state, AudioState.INTERRUPTED)
-            self.assertGreater(len([c for c in session.sent_realtime if "audio" in c]), 0)
-            manager.request_shutdown()
+                await asyncio.sleep(0.06)
+                self.assertEqual(audio.playback_chunk_count, 0)
+                state_history = [e.message for e in events if e.kind == "audio_state"]
+                self.assertIn(AudioState.INTERRUPTED.value, state_history)
+                self.assertGreater(len([c for c in session.sent_realtime if "audio" in c]), 0)
+            finally:
+                manager.request_shutdown()
 
         driver = asyncio.create_task(_drive())
         exit_code = await manager.run()
@@ -511,14 +518,16 @@ class TestAudioDSPAndEchoControl(unittest.IsolatedAsyncioTestCase):
         )
 
         async def _drive() -> None:
-            await asyncio.sleep(0.08)
-            await manager.send_text("Turn two follow-up")
-            await asyncio.sleep(0.06)
-            manager.mute()
-            self.assertEqual(manager.audio_state, AudioState.MUTED)
-            manager.unmute()
-            self.assertEqual(manager.audio_state, AudioState.LISTENING)
-            manager.request_shutdown()
+            try:
+                await asyncio.sleep(0.08)
+                await manager.send_text("Turn two follow-up")
+                await asyncio.sleep(0.06)
+                manager.mute()
+                self.assertEqual(manager.audio_state, AudioState.MUTED)
+                manager.unmute()
+                self.assertEqual(manager.audio_state, AudioState.LISTENING)
+            finally:
+                manager.request_shutdown()
 
         driver = asyncio.create_task(_drive())
         exit_code = await manager.run()

@@ -286,40 +286,42 @@ class TestAudioConfigAndLive(unittest.IsolatedAsyncioTestCase):
         )
 
         async def _drive() -> None:
-            await asyncio.sleep(0.05)
-            # Send a short voiced segment first so an active audio stream exists, then mute.
-            import math
-            import struct
+            try:
+                await asyncio.sleep(0.05)
+                # Send a short voiced segment first so an active audio stream exists, then mute.
+                import math
+                import struct
 
-            samples = [
-                int(12000 * (0.6 * math.sin(2 * math.pi * 150 * i / 16000) + 0.4 * math.sin(2 * math.pi * 300 * i / 16000)))
-                for i in range(320)
-            ]
-            voiced_chunk = struct.pack("<320h", *samples)
-            for _ in range(3):
+                samples = [
+                    int(12000 * (0.6 * math.sin(2 * math.pi * 150 * i / 16000) + 0.4 * math.sin(2 * math.pi * 300 * i / 16000)))
+                    for i in range(320)
+                ]
+                voiced_chunk = struct.pack("<320h", *samples)
+                for _ in range(3):
+                    audio._input_callback(voiced_chunk, 320, None, None)
+                    await asyncio.sleep(0.025)
+
+                sent_before_mute = len([c for c in fake_session.sent_realtime if "audio" in c])
+                self.assertGreater(sent_before_mute, 0)
+
+                audio.enqueue_playback(b"\x01\x02" * 16)
+                self.assertEqual(audio.playback_chunk_count, 1)
+
+                manager.mute()
                 audio._input_callback(voiced_chunk, 320, None, None)
-                await asyncio.sleep(0.025)
+                await asyncio.sleep(0.08)
 
-            sent_before_mute = len([c for c in fake_session.sent_realtime if "audio" in c])
-            self.assertGreater(sent_before_mute, 0)
+                sent_after_mute = len([c for c in fake_session.sent_realtime if "audio" in c])
+                self.assertEqual(
+                    sent_after_mute,
+                    sent_before_mute,
+                    "Muted mic audio must never be uploaded to Live session.",
+                )
 
-            audio.enqueue_playback(b"\x01\x02" * 16)
-            self.assertEqual(audio.playback_chunk_count, 1)
-
-            manager.mute()
-            audio._input_callback(voiced_chunk, 320, None, None)
-            await asyncio.sleep(0.08)
-
-            sent_after_mute = len([c for c in fake_session.sent_realtime if "audio" in c])
-            self.assertEqual(
-                sent_after_mute,
-                sent_before_mute,
-                "Muted mic audio must never be uploaded to Live session.",
-            )
-
-            manager.emergency_stop()
-            self.assertEqual(audio.playback_chunk_count, 0)
-            manager.request_shutdown()
+                manager.emergency_stop()
+                self.assertEqual(audio.playback_chunk_count, 0)
+            finally:
+                manager.request_shutdown()
 
         driver = asyncio.create_task(_drive())
         exit_code = await manager.run()

@@ -11,12 +11,13 @@ from aurix.audio import AudioIO, list_audio_devices
 from aurix.config import AurixConfig
 from aurix.controller import TaskController
 from aurix.live import LiveEvent, LiveSessionManager
+from aurix.tools.builtin import create_default_registry
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="aurix",
-        description="AURIX — Voice-first Windows desktop agent (M0–M2 MVP).",
+        description="AURIX — Voice-first Windows desktop agent (M3 Execution Engine).",
     )
     parser.add_argument(
         "--text-only",
@@ -51,6 +52,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Audio duplex mode: half_duplex (pause mic while speaking), "
             "auto (AEC+VAD+NS with half-duplex fallback), or full_duplex (AEC+VAD+NS)."
         ),
+    )
+    parser.add_argument(
+        "--browser",
+        choices=("auto", "chrome", "edge", "brave", "chromium"),
+        default=None,
+        help="Preferred browser for web and YouTube automation.",
     )
     return parser.parse_args(argv)
 
@@ -121,10 +128,11 @@ async def _console_command_loop(
         if lower in {"/status", "status"}:
             muted = manager.audio.is_muted if manager.audio else True
             erle = f"{manager.audio.dsp.aec.erle_db:.1f}dB" if manager.audio else "n/a"
+            tool_count = len(manager.registry.tool_names) if manager.registry else 0
             print(
                 f"\n[Status] audio={manager.audio_state.value} task={controller.state.value} "
                 f"duplex={manager.config.duplex_mode} muted={muted} aec_erle={erle} "
-                f"history={len(controller.history)}",
+                f"tools={tool_count} history={len(controller.history)}",
                 flush=True,
             )
             continue
@@ -143,20 +151,44 @@ async def _run_async(args: argparse.Namespace) -> int:
         config.output_device = args.output_device
     if args.duplex is not None:
         config.duplex_mode = args.duplex
+    if args.browser is not None:
+        config.browser_preference = args.browser
+
+    executor = ActionExecutor(workspace_dir=config.workspace_dir)
+    manager_ref: dict[str, LiveSessionManager] = {}
+
+    def _on_media_change(playing: bool) -> None:
+        mgr = manager_ref.get("manager")
+        if mgr is not None:
+            mgr.notify_media_playback(playing)
+
+    def _on_screen_notice(notice: str) -> None:
+        print(f"\n[Privacy]: {notice}", flush=True)
+
+    registry = create_default_registry(
+        config,
+        action_executor=executor,
+        on_media_state_change=_on_media_change,
+        on_screen_notice=_on_screen_notice,
+    )
 
     if args.check:
         errors = config.validate_for_live()
-        print("AURIX configuration summary:", config.safe_summary())
+        summary = config.safe_summary()
+        summary["registered_tools"] = list(registry.tool_names)
+        print("AURIX configuration summary:", summary)
         if errors:
             for err in errors:
                 print(f"[Config Error]: {err}", file=sys.stderr)
+            await registry.close()
             return 1
         print("Configuration looks valid.")
+        await registry.close()
         return 0
 
-    executor = ActionExecutor(workspace_dir=config.workspace_dir)
     controller = TaskController(
         executor=executor,
+        registry=registry,
         tool_timeout_seconds=config.tool_timeout_seconds,
     )
     audio = (
@@ -183,16 +215,17 @@ async def _run_async(args: argparse.Namespace) -> int:
         config=config,
         controller=controller,
         audio=audio,
+        registry=registry,
         text_only=args.text_only,
         on_event=_print_event,
     )
+    manager_ref["manager"] = manager
 
-    print("AURIX MVP starting.")
+    print(f"AURIX M3 starting with {len(registry.tool_names)} registered tools.")
     if not args.text_only:
         print(
-            f"Audio mode: {config.duplex_mode} | "
-            f"Mic: {config.input_device or 'default'} | "
-            f"Speaker: {config.output_device or 'default'}"
+            f"Audio mode: {config.duplex_mode} | Browser: {config.browser_preference} | "
+            f"Mic: {config.input_device or 'default'} | Speaker: {config.output_device or 'default'}"
         )
         print(
             "Notice: When unmuted, detected speech audio is streamed to Google Gemini Live API "
@@ -205,6 +238,15 @@ async def _run_async(args: argparse.Namespace) -> int:
         _console_command_loop(manager, controller),
         name="aurix-console",
     )
+    open_app_spec = registry.get("open_app")
+    warmup_task: asyncio.Task[object] | None = None
+    if open_app_spec is not None and open_app_spec.handler is not None:
+        bound_self = getattr(open_app_spec.handler, "__self__", None)
+        if bound_self is not None and hasattr(bound_self, "warm_cache"):
+            warmup_task = asyncio.create_task(
+                asyncio.to_thread(bound_self.warm_cache),
+                name="aurix-app-cache-warmup",
+            )
     try:
         done, _ = await asyncio.wait(
             [session_task, console_task],
@@ -216,10 +258,13 @@ async def _run_async(args: argparse.Namespace) -> int:
         return session_task.result() if session_task.done() else 0
     finally:
         manager.request_shutdown()
-        for task in (console_task, session_task):
+        pending_tasks = [console_task, session_task]
+        if warmup_task is not None:
+            pending_tasks.append(warmup_task)
+        for task in pending_tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(console_task, session_task, return_exceptions=True)
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -6,11 +6,14 @@ import asyncio
 from dataclasses import dataclass
 from enum import Enum
 import logging
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 import uuid
 
 from aurix.actions import ActionExecutor, ActionResult
 from aurix.security import ActionPolicy, PolicyError
+
+if TYPE_CHECKING:
+    from aurix.tools.registry import ToolRegistry
 
 logger = logging.getLogger("aurix.controller")
 
@@ -45,15 +48,19 @@ class TaskController:
 
     def __init__(
         self,
-        executor: ActionExecutor,
+        executor: ActionExecutor | None = None,
         *,
+        registry: ToolRegistry | None = None,
         policy: ActionPolicy | None = None,
         tool_timeout_seconds: float = 10.0,
         max_concurrent_tools: int = 2,
         on_state_change: Callable[[TaskState], None] | None = None,
     ) -> None:
         self.executor = executor
-        self.policy = policy or ActionPolicy()
+        self.registry = registry
+        self.policy = policy or ActionPolicy(registry=registry)
+        if registry is not None:
+            self.policy.attach_registry(registry)
         self.tool_timeout_seconds = tool_timeout_seconds
         self._semaphore = asyncio.Semaphore(max_concurrent_tools)
         self._on_state_change = on_state_change
@@ -141,6 +148,12 @@ class TaskController:
             self._record(result, cache_result=True)
             return result
 
+        effective_timeout = self.tool_timeout_seconds
+        if self.registry is not None:
+            spec = self.registry.get(validated.name)
+            if spec is not None and spec.timeout_seconds is not None:
+                effective_timeout = spec.timeout_seconds
+
         async def _run_validated() -> ActionResult:
             async with self._semaphore:
                 if self._stop_requested:
@@ -153,6 +166,20 @@ class TaskController:
                         error_code="CANCELLED",
                     )
                 self.set_state(TaskState.EXECUTING)
+
+                if self.registry is not None:
+                    return await self.registry.execute(validated, action_id=resolved_id)
+
+                if self.executor is None:
+                    return ActionResult(
+                        action_id=resolved_id,
+                        tool_name=validated.name,
+                        status="failed",
+                        ok=False,
+                        message="No tool registry or action executor configured.",
+                        error_code="NO_EXECUTOR",
+                    )
+
                 if validated.name == "open_app":
                     return await asyncio.to_thread(
                         self.executor.open_app,
@@ -185,7 +212,7 @@ class TaskController:
         task = asyncio.create_task(_run_validated(), name=f"aurix-tool-{resolved_id}")
         self._active_tasks[resolved_id] = task
         try:
-            result = await asyncio.wait_for(task, timeout=self.tool_timeout_seconds)
+            result = await asyncio.wait_for(task, timeout=effective_timeout)
             if result.status == "failed":
                 self.set_state(TaskState.FAILED)
             elif result.status == "cancelled":
@@ -209,7 +236,7 @@ class TaskController:
                 tool_name=validated.name,
                 status="failed",
                 ok=False,
-                message=f"Tool '{validated.name}' timed out after {self.tool_timeout_seconds:.1f}s.",
+                message=f"Tool '{validated.name}' timed out after {effective_timeout:.1f}s.",
                 error_code="TOOL_TIMEOUT",
             )
             self.set_state(TaskState.FAILED)
@@ -226,9 +253,10 @@ class TaskController:
         finally:
             self._active_tasks.pop(resolved_id, None)
 
-        # Do not cache cancelled results so a re-issued distinct call can succeed later,
-        # but cache completed/failed ones by exact action_id to guarantee idempotency.
-        self._record(result, cache_result=(result.status != "cancelled"))
+        self._record(
+            result,
+            cache_result=(result.status not in {"cancelled", "approval_required"}),
+        )
         return result
 
     def _record(self, result: ActionResult, *, cache_result: bool = False) -> None:

@@ -19,6 +19,7 @@ from aurix.audio import AudioIO, AudioState
 from aurix.config import AurixConfig
 from aurix.controller import TaskController, TaskState
 from aurix.security import redact_secrets
+from aurix.tools.registry import ToolRegistry
 
 logger = logging.getLogger("aurix.live")
 
@@ -31,8 +32,10 @@ class LiveEvent:
     message: str
 
 
-def build_tool_declarations() -> list[Any]:
-    """Build typed Gemini Live function declarations for the 3 MVP tools."""
+def build_tool_declarations(registry: ToolRegistry | None = None) -> list[Any]:
+    """Build typed Gemini Live function declarations from ToolRegistry or MVP fallback."""
+    if registry is not None:
+        return registry.build_gemini_tools()
     if types is None:
         raise RuntimeError("google-genai is not installed.")
 
@@ -97,6 +100,7 @@ def build_live_config(
     config: AurixConfig,
     *,
     text_only: bool = False,
+    registry: ToolRegistry | None = None,
 ) -> Any:
     """Create the Gemini LiveConnectConfig for voice or text-only fallback mode."""
     if types is None:
@@ -106,7 +110,7 @@ def build_live_config(
     kwargs: dict[str, Any] = {
         "response_modalities": [modality],
         "system_instruction": config.system_instruction,
-        "tools": build_tool_declarations(),
+        "tools": build_tool_declarations(registry=registry),
     }
     if not text_only and hasattr(types, "RealtimeInputConfig"):
         kwargs["realtime_input_config"] = types.RealtimeInputConfig(
@@ -151,6 +155,7 @@ class LiveSessionManager:
         controller: TaskController,
         *,
         audio: AudioIO | None = None,
+        registry: ToolRegistry | None = None,
         text_only: bool = False,
         client_factory: Callable[[AurixConfig], Any] | None = None,
         on_event: Callable[[LiveEvent], None] | None = None,
@@ -158,6 +163,7 @@ class LiveSessionManager:
         self.config = config
         self.controller = controller
         self.audio = audio
+        self.registry = registry or controller.registry
         self.text_only = text_only
         self._client_factory = client_factory or _make_default_client
         self._on_event = on_event
@@ -173,7 +179,32 @@ class LiveSessionManager:
         self._barge_in_frames = 0
         self._pre_roll: deque[bytes] = deque(maxlen=10)
         self._barge_in_buffer: deque[bytes] = deque(maxlen=3)
+        self._media_playing = False
         self._closing = False
+
+    def notify_media_playback(self, playing: bool) -> None:
+        """Adjust VAD strictness or mute during external media playback to reduce feedback."""
+        self._media_playing = bool(playing)
+        if self.audio is None:
+            return
+        if self._media_playing:
+            if self.config.mute_on_media_playback:
+                self.mute()
+                self._emit("status", "Media playback active; microphone auto-muted (use /unmute to speak).")
+            else:
+                # Raise WebRTC VAD aggressiveness to strictest setting (3) during external media playback.
+                self.audio.dsp.vad.aggressiveness = 3
+                if self.audio.dsp.vad._vad is not None:
+                    self.audio.dsp.vad._vad.set_mode(3)
+                self._emit(
+                    "status",
+                    "Media playback active; raised VAD strictness (headphones or /mute recommended on speakers).",
+                )
+        else:
+            restored = max(0, min(3, int(self.config.vad_aggressiveness)))
+            self.audio.dsp.vad.aggressiveness = restored
+            if self.audio.dsp.vad._vad is not None:
+                self.audio.dsp.vad._vad.set_mode(restored)
 
     def _emit(self, kind: str, message: str) -> None:
         safe_msg = redact_secrets(message, [self.config.api_key])
@@ -525,7 +556,11 @@ class LiveSessionManager:
             raise ValueError(" ".join(errors))
 
         client = self._client_factory(self.config)
-        live_config = build_live_config(self.config, text_only=self.text_only)
+        live_config = build_live_config(
+            self.config,
+            text_only=self.text_only,
+            registry=self.registry,
+        )
         self._emit("status", f"Connecting to Gemini Live model '{self.config.model}'...")
 
         async with client.aio.live.connect(model=self.config.model, config=live_config) as session:
@@ -625,6 +660,8 @@ class LiveSessionManager:
             return 0
         finally:
             self.emergency_stop()
+            if self.registry is not None:
+                await self.registry.close()
             if self.audio is not None:
                 self.audio.stop()
             self._set_audio_state(AudioState.IDLE)

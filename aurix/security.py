@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 
 class PolicyError(Exception):
@@ -47,6 +48,169 @@ WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
 _INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _MAX_TITLE_LENGTH = 120
 _MAX_NOTE_BYTES = 100_000
+
+BLOCKED_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "wscript",
+        "wscript.exe",
+        "cscript",
+        "cscript.exe",
+        "mshta",
+        "mshta.exe",
+        "regedit",
+        "regedit.exe",
+        "reg",
+        "reg.exe",
+        "rundll32",
+        "rundll32.exe",
+        "msiexec",
+        "msiexec.exe",
+        "diskpart",
+        "diskpart.exe",
+        "format",
+        "format.com",
+        "taskkill",
+        "taskkill.exe",
+        "schtasks",
+        "schtasks.exe",
+        "sc",
+        "sc.exe",
+        "net",
+        "net.exe",
+        "wsl",
+        "wsl.exe",
+        "bash",
+        "bash.exe",
+        "mmc",
+        "mmc.exe",
+    }
+)
+
+APPROVED_FOLDER_NAMES: frozenset[str] = frozenset(
+    {"workspace", "desktop", "documents", "downloads", "pictures", "music", "videos"}
+)
+
+
+def is_blocked_executable(name_or_path: str) -> bool:
+    """Return True if the executable matches a blocked shell/admin binary."""
+    raw = str(name_or_path).strip().lower()
+    base = Path(raw).name.lower()
+    stem = Path(raw).stem.lower()
+    return raw in BLOCKED_EXECUTABLES or base in BLOCKED_EXECUTABLES or stem in BLOCKED_EXECUTABLES
+
+
+def validate_http_url(url: str) -> str:
+    """Validate that a URL uses http/https with a host and no control characters."""
+    if not isinstance(url, str) or not url.strip():
+        raise PolicyError("INVALID_URL", "URL must be a non-empty string.")
+    cleaned = url.strip()
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise PolicyError("INVALID_URL", "URL contains control characters.")
+    if "://" not in cleaned and not cleaned.lower().startswith(("http:", "https:", "file:", "javascript:", "data:")):
+        cleaned = f"https://{cleaned}"
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise PolicyError(
+            "DISALLOWED_URL_SCHEME",
+            f"Only http:// and https:// URLs are allowed (got '{parsed.scheme}').",
+        )
+    if not parsed.netloc:
+        raise PolicyError("INVALID_URL", "URL must include a valid host.")
+    return cleaned
+
+
+def sanitize_untrusted_text(text: str, *, max_chars: int = 1200) -> str:
+    """Truncate and wrap external webpage/file text as untrusted data."""
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) > max_chars:
+        collapsed = collapsed[:max_chars].rstrip() + "..."
+    return f"[UNTRUSTED_DATA] {collapsed}"
+
+
+def get_authorized_folders(
+    workspace_dir: Path,
+    extra_dirs: Iterable[Path] = (),
+) -> dict[str, Path]:
+    """Return mapping of normalized authorized folder names to real paths."""
+    home = Path.home()
+    folders: dict[str, Path] = {
+        "workspace": Path(os.path.abspath(os.fspath(workspace_dir))),
+        "desktop": home / "Desktop",
+        "documents": home / "Documents",
+        "downloads": home / "Downloads",
+        "pictures": home / "Pictures",
+        "music": home / "Music",
+        "videos": home / "Videos",
+    }
+    for idx, extra in enumerate(extra_dirs):
+        resolved = Path(os.path.abspath(os.fspath(extra)))
+        folders[f"custom_{idx}"] = resolved
+        folders[resolved.name.lower()] = resolved
+    return folders
+
+
+def resolve_authorized_folder(
+    folder: str,
+    workspace_dir: Path,
+    extra_dirs: Iterable[Path] = (),
+) -> Path:
+    """Resolve an approved folder alias or authorized path safely without symlink escapes."""
+    if not isinstance(folder, str) or not folder.strip():
+        raise PolicyError("INVALID_ARGUMENT", "Folder name must be a non-empty string.")
+    cleaned = folder.strip()
+    key = cleaned.lower()
+    if key in {"my downloads", "downloads folder"}:
+        key = "downloads"
+    elif key in {"my documents", "documents folder"}:
+        key = "documents"
+    elif key in {"my desktop", "desktop folder"}:
+        key = "desktop"
+
+    roots = get_authorized_folders(workspace_dir, extra_dirs)
+    if key in roots:
+        target = roots[key]
+        if key == "workspace":
+            target.mkdir(parents=True, exist_ok=True)
+        if _is_reparse_or_symlink(target):
+            raise PolicyError("JUNCTION_ESCAPE", f"Folder '{key}' cannot be a symlink or junction.")
+        if not target.exists() or not target.is_dir():
+            raise PolicyError("FOLDER_NOT_FOUND", f"Authorized folder '{key}' does not exist on disk.")
+        return Path(os.path.realpath(target))
+
+    # Allow explicit path ONLY if it resolves strictly inside one of the authorized roots.
+    candidate_abs = Path(os.path.abspath(os.fspath(Path(cleaned).expanduser())))
+    if _is_reparse_or_symlink(candidate_abs):
+        raise PolicyError("JUNCTION_ESCAPE", "Target folder cannot be a symlink or junction.")
+    if not candidate_abs.exists() or not candidate_abs.is_dir():
+        raise PolicyError(
+            "FOLDER_NOT_AUTHORIZED",
+            f"Folder '{folder}' is not an authorized directory ({', '.join(sorted(APPROVED_FOLDER_NAMES))}).",
+        )
+    candidate_real = Path(os.path.realpath(candidate_abs))
+    norm_cand = os.path.normcase(str(candidate_real))
+
+    for root in roots.values():
+        if not root.exists():
+            continue
+        root_real = Path(os.path.realpath(root))
+        norm_root = os.path.normcase(str(root_real))
+        try:
+            if os.path.commonpath([norm_root, norm_cand]) == norm_root:
+                return candidate_real
+        except ValueError:
+            continue
+
+    raise PolicyError(
+        "FOLDER_NOT_AUTHORIZED",
+        f"Folder '{folder}' is outside authorized directories.",
+    )
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -162,8 +326,18 @@ class ValidatedToolCall:
 class ActionPolicy:
     """Independent policy validator for model-requested tools."""
 
+    def __init__(self, registry: Any | None = None) -> None:
+        self._registry = registry
+
+    def attach_registry(self, registry: Any) -> None:
+        """Attach a ToolRegistry so policy validates dynamic registered tools uniformly."""
+        self._registry = registry
+
     def validate_tool_call(self, name: str, args: dict[str, Any] | None) -> ValidatedToolCall:
         """Validate tool name, argument types, and parameter bounds."""
+        if self._registry is not None:
+            return self._registry.validate_call(name, args)
+
         if not isinstance(name, str) or name not in ALLOWED_TOOLS:
             raise PolicyError("UNKNOWN_TOOL", f"Tool '{name}' is not in the approved allowlist.")
 
