@@ -156,6 +156,7 @@ class LiveSessionManager:
         *,
         audio: AudioIO | None = None,
         registry: ToolRegistry | None = None,
+        orchestrator: Any | None = None,
         text_only: bool = False,
         client_factory: Callable[[AurixConfig], Any] | None = None,
         on_event: Callable[[LiveEvent], None] | None = None,
@@ -164,6 +165,7 @@ class LiveSessionManager:
         self.controller = controller
         self.audio = audio
         self.registry = registry or controller.registry
+        self.orchestrator = orchestrator
         self.text_only = text_only
         self._client_factory = client_factory or _make_default_client
         self._on_event = on_event
@@ -247,6 +249,11 @@ class LiveSessionManager:
 
     def emergency_stop(self) -> None:
         """Stop playback and cancel queued/running local actions immediately, even offline."""
+        if self.orchestrator is not None:
+            try:
+                self.orchestrator.pause_task("Paused by local emergency stop.")
+            except Exception:
+                pass
         dropped_audio = 0
         if self.audio is not None:
             dropped_audio = self.audio.clear_playback()

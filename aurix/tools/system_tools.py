@@ -285,6 +285,7 @@ class SystemController:
             )
 
         needle = query.strip().lower()
+        query_tokens = [tok for tok in needle.replace("_", " ").replace("-", " ").split() if tok]
         limit = max(1, min(50, int(max_results)))
         max_depth = 4
         max_scanned = 5000
@@ -307,7 +308,12 @@ class SystemController:
                             if depth < max_depth:
                                 queue.append((entry_path, depth + 1))
                         elif entry.is_file(follow_symlinks=False):
-                            if needle in entry.name.lower():
+                            fname_l = entry.name.lower()
+                            fname_norm = fname_l.replace("_", " ").replace("-", " ")
+                            matched = (needle in fname_l) or (
+                                bool(query_tokens) and all(tok in fname_norm for tok in query_tokens)
+                            )
+                            if matched:
                                 stat_res = entry.stat(follow_symlinks=False)
                                 matches.append(
                                     {

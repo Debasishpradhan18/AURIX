@@ -11,7 +11,12 @@ from aurix.audio import AudioIO, list_audio_devices
 from aurix.config import AurixConfig
 from aurix.controller import TaskController
 from aurix.live import LiveEvent, LiveSessionManager
-from aurix.tools.builtin import create_default_registry
+from aurix.memory.task_context import TaskContextManager
+from aurix.orchestrator.engine import OrchestrationEngine
+from aurix.orchestrator.state import ProgressUpdate
+from aurix.planner.intent import IntentAnalyzer
+from aurix.planner.planner import TaskPlanner
+from aurix.tools.builtin import attach_orchestrator_tools, create_default_registry
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -200,6 +205,25 @@ async def _run_async(args: argparse.Namespace) -> int:
         on_screen_notice=_on_screen_notice,
     )
 
+    controller = TaskController(
+        executor=executor,
+        registry=registry,
+        tool_timeout_seconds=config.tool_timeout_seconds,
+    )
+
+    def _on_progress(update: ProgressUpdate) -> None:
+        print(f"\n[Progress | {update.state.value}]: {update.message}", flush=True)
+
+    orchestrator = OrchestrationEngine(
+        registry=registry,
+        controller=controller,
+        intent_analyzer=IntentAnalyzer(config=config),
+        planner=TaskPlanner(registry, config=config),
+        context=TaskContextManager(secrets_to_redact=(config.api_key,) if config.api_key else ()),
+        on_progress=_on_progress,
+    )
+    attach_orchestrator_tools(registry, orchestrator)
+
     if args.check:
         errors = config.validate_for_live()
         summary = config.safe_summary()
@@ -214,11 +238,6 @@ async def _run_async(args: argparse.Namespace) -> int:
         await registry.close()
         return 0
 
-    controller = TaskController(
-        executor=executor,
-        registry=registry,
-        tool_timeout_seconds=config.tool_timeout_seconds,
-    )
     audio = (
         None
         if args.text_only
@@ -244,6 +263,7 @@ async def _run_async(args: argparse.Namespace) -> int:
         controller=controller,
         audio=audio,
         registry=registry,
+        orchestrator=orchestrator,
         text_only=args.text_only,
         on_event=_ConsolePrinter(verbose_states=bool(args.verbose_states)),
     )

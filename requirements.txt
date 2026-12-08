@@ -10,3 +10,6 @@ pycaw>=20240210
 comtypes>=1.4.0
 mss>=10.0.0
 uiautomation>=2.0.25
+python-pptx>=1.0.0
+python-docx>=1.1.0
+pypdf>=5.0.0

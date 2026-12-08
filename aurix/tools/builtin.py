@@ -9,6 +9,7 @@ from aurix.config import AurixConfig
 from aurix.security import PolicyError, validate_http_url, validate_note_title
 from aurix.tools.browser_tools import BrowserController
 from aurix.tools.desktop_interaction import DesktopInteractionController
+from aurix.tools.document_tools import DocumentController
 from aurix.tools.registry import ToolParam, ToolRegistry, ToolSpec
 from aurix.tools.system_tools import SystemController
 from aurix.tools.windows_apps import WindowsAppManager
@@ -41,10 +42,11 @@ def create_default_registry(
     browser_controller: BrowserController | None = None,
     youtube_controller: YouTubeMediaController | None = None,
     desktop_controller: DesktopInteractionController | None = None,
+    document_controller: DocumentController | None = None,
     on_media_state_change: Callable[[bool], None] | None = None,
     on_screen_notice: Callable[[str], None] | None = None,
 ) -> ToolRegistry:
-    """Build and populate the complete AURIX M4 ToolRegistry."""
+    """Build and populate the complete AURIX M5 ToolRegistry."""
     executor = action_executor or ActionExecutor(workspace_dir=config.workspace_dir)
     apps = app_manager or WindowsAppManager(
         app_dirs=config.app_dirs,
@@ -77,6 +79,10 @@ def create_default_registry(
             ui_recognition=ui_recognition,
             window_focuser=lambda target: apps.manage_window("focus", target=target, action_id="focus-pre").ok,
         )
+    docs = document_controller or DocumentController(
+        workspace_dir=config.workspace_dir,
+        allowed_dirs=config.allowed_dirs,
+    )
 
     registry = ToolRegistry()
     browser_timeout = max(config.browser_timeout_seconds, 15.0)
@@ -431,5 +437,192 @@ def create_default_registry(
         )
     )
 
+    # --- M5 Document & Presentation Tools ---
+    registry.register(
+        ToolSpec(
+            name="read_document",
+            description=(
+                "Safely read text from a .txt, .md, .csv, .json, .docx, or .pdf file inside an "
+                "authorized folder (documents, downloads, desktop, workspace)."
+            ),
+            params=(
+                ToolParam("path_or_query", "string", "Filename, path, or search substring.", required=True),
+                ToolParam("folder", "string", "Authorized folder (default: documents).", required=False),
+                ToolParam("max_chars", "integer", "Maximum characters to return.", required=False),
+            ),
+            handler=docs.read_document,
+            timeout_seconds=15.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="create_document",
+            description="Create and verify a .txt, .md, or .docx document in an authorized folder without overwriting.",
+            params=(
+                ToolParam("title", "string", "Safe document title.", required=True),
+                ToolParam("content", "string", "Document text content.", required=True),
+                ToolParam("folder", "string", "Target folder (documents, workspace, etc.).", required=False),
+                ToolParam("format", "string", "File format.", required=False, enum=("txt", "md", "docx")),
+            ),
+            handler=docs.create_document,
+            timeout_seconds=15.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="create_presentation",
+            description=(
+                "Create a verified PowerPoint (.pptx) presentation from a JSON list of slides "
+                "[{\"title\": ..., \"bullets\": [...]}] and optionally open it."
+            ),
+            params=(
+                ToolParam("title", "string", "Presentation file title.", required=True),
+                ToolParam("slides_json", "string", "JSON array of slide objects with title and bullets.", required=True),
+                ToolParam("folder", "string", "Target folder (default: documents).", required=False),
+                ToolParam("open_after", "boolean", "Open the presentation after verifying save.", required=False),
+            ),
+            handler=docs.create_presentation,
+            timeout_seconds=20.0,
+        )
+    )
+
     registry.register_closer(browser.close)
     return registry
+
+
+def attach_orchestrator_tools(registry: ToolRegistry, orchestrator: Any) -> None:
+    """Register M5 autonomous task planning & lifecycle control tools onto `registry`."""
+
+    async def _run_autonomous_task(objective: str, *, action_id: str) -> Any:
+        from aurix.actions import ActionResult
+        from aurix.orchestrator.state import OrchestratorState
+
+        outcome = await orchestrator.handle_instruction(objective)
+        status_map = {
+            OrchestratorState.COMPLETED: "verified",
+            OrchestratorState.AWAITING_APPROVAL: "approval_required",
+            OrchestratorState.CANCELLED: "cancelled",
+            OrchestratorState.PAUSED: "unverified",
+            OrchestratorState.FAILED: "failed",
+        }
+        status = status_map.get(outcome.state, "unverified")
+        return ActionResult(
+            action_id=action_id,
+            tool_name="run_autonomous_task",
+            status=status,  # type: ignore[arg-type]
+            ok=(outcome.state in {OrchestratorState.COMPLETED, OrchestratorState.PAUSED}),
+            message=outcome.message,
+            evidence={
+                "orchestrator_state": outcome.state.value,
+                "plan": outcome.plan.to_dict() if outcome.plan else None,
+            },
+            artifact_paths=list(outcome.artifact_paths),
+        )
+
+    async def _manage_task_execution(action: str, *, action_id: str) -> Any:
+        from aurix.actions import ActionResult
+        from aurix.orchestrator.state import OrchestratorState
+
+        act = action.strip().lower()
+        if act == "continue":
+            outcome = await orchestrator.continue_task()
+        elif act == "stop":
+            msg = orchestrator.pause_task("Paused by user.")
+            return ActionResult(
+                action_id=action_id,
+                tool_name="manage_task_execution",
+                status="unverified",
+                ok=True,
+                message=msg,
+                evidence={"orchestrator_state": orchestrator.state.value},
+            )
+        elif act == "cancel":
+            msg = orchestrator.cancel_task()
+            return ActionResult(
+                action_id=action_id,
+                tool_name="manage_task_execution",
+                status="cancelled",
+                ok=True,
+                message=msg,
+                evidence={"orchestrator_state": orchestrator.state.value},
+            )
+        elif act == "skip":
+            outcome = await orchestrator.skip_current_step()
+        elif act == "try_another_way":
+            outcome = await orchestrator.try_another_way()
+        elif act == "approve":
+            outcome = await orchestrator.approve_pending(approved=True)
+        elif act == "deny":
+            outcome = await orchestrator.approve_pending(approved=False)
+        elif act == "explain":
+            msg = orchestrator.context.explain_current_state()
+            return ActionResult(
+                action_id=action_id,
+                tool_name="manage_task_execution",
+                status="verified",
+                ok=True,
+                message=msg,
+                evidence={"orchestrator_state": orchestrator.state.value},
+            )
+        else:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="manage_task_execution",
+                status="failed",
+                ok=False,
+                message=f"Unsupported task control action '{action}'.",
+                error_code="INVALID_ARGUMENT",
+            )
+
+        status_map = {
+            OrchestratorState.COMPLETED: "verified",
+            OrchestratorState.AWAITING_APPROVAL: "approval_required",
+            OrchestratorState.CANCELLED: "cancelled",
+            OrchestratorState.PAUSED: "unverified",
+            OrchestratorState.FAILED: "failed",
+        }
+        return ActionResult(
+            action_id=action_id,
+            tool_name="manage_task_execution",
+            status=status_map.get(outcome.state, "unverified"),  # type: ignore[arg-type]
+            ok=(outcome.state in {OrchestratorState.COMPLETED, OrchestratorState.PAUSED}),
+            message=outcome.message,
+            evidence={"orchestrator_state": outcome.state.value},
+            artifact_paths=list(outcome.artifact_paths),
+        )
+
+    registry.register(
+        ToolSpec(
+            name="run_autonomous_task",
+            description=(
+                "Plan, validate, execute, verify, and dynamically replan a complex multi-step "
+                "user objective (e.g., preparing a presentation, finding and summarizing a report, "
+                "web research report, drafting a message, or multi-step desktop workflow)."
+            ),
+            params=(
+                ToolParam("objective", "string", "Natural-language description of the user's goal.", required=True),
+            ),
+            handler=_run_autonomous_task,
+            timeout_seconds=90.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="manage_task_execution",
+            description=(
+                "Control or inspect an active autonomous multi-step task: continue, stop, cancel, "
+                "skip, try_another_way, approve, deny, or explain."
+            ),
+            params=(
+                ToolParam(
+                    "action",
+                    "string",
+                    "Task lifecycle action.",
+                    required=True,
+                    enum=("continue", "stop", "cancel", "skip", "try_another_way", "approve", "deny", "explain"),
+                ),
+            ),
+            handler=_manage_task_execution,
+            timeout_seconds=90.0,
+        )
+    )

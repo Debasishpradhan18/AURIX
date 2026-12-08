@@ -1,6 +1,6 @@
-# AURIX — Windows Desktop Voice Agent (M4 Screen Vision & Desktop Interaction)
+# AURIX — Windows Desktop Voice Agent (M5 Autonomous Task Planning & Execution)
 
-**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, and an independent local policy and verification engine.
+**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, document/presentation tooling (`python-pptx`, `python-docx`, `pypdf`), and an autonomous M5 planning, verification, and replanning engine.
 
 ---
 
@@ -18,11 +18,28 @@ AURIX/
     __init__.py
     config.py                       # Environment configuration & safe validation
     security.py                     # Allowlists, path canonicalization, URL/folder/shell guardrails
+    approvals.py                    # M5 risk-based human approval classification
     actions.py                      # Core ActionResult contract and legacy note/time handlers
     controller.py                   # Task lifecycle state, timeouts, idempotency, local cancellation
     dsp.py                          # 24->16 kHz speaker reference, NLMS AEC, noise suppression, WebRTC VAD
     audio.py                        # 16 kHz/24 kHz PCM I/O, device selection, AudioState, duplex gating
     live.py                         # Gemini Live adapter, echo-safe streaming, barge-in, tool dispatch
+    memory/
+      __init__.py
+      task_context.py               # M5 in-session task state, step outputs, and log redaction
+    planner/
+      __init__.py
+      task_models.py                # M5 ExecutionPlan, PlanStep, RetryPolicy data models
+      intent.py                     # M5 natural intent & control directive analyzer
+      planner.py                    # M5 dynamic multi-step task decomposition
+      validator.py                  # M5 DAG & policy plan validator
+      replanner.py                  # M5 safe failure recovery & alternative planning
+    orchestrator/
+      __init__.py
+      state.py                      # M5 OrchestratorState & spoken ProgressUpdate payloads
+      verifier.py                   # M5 post-step outcome verification
+      executor.py                   # M5 dependency template resolution & bounded retries
+      engine.py                     # M5 Observe-Plan-Validate-Act-Verify-Replan loop
     vision/
       __init__.py
       screen_capture.py             # M4.1 DPI-aware multi-monitor in-memory screen capture
@@ -36,7 +53,8 @@ AURIX/
       browser_tools.py              # Playwright Chrome/Edge/Brave tabs, Google search, visible UI interaction
       youtube_tools.py              # YouTube search, autoplay handling, verified media playback control
       desktop_interaction.py        # M4.4/M4.5 Observe-Act-Verify Win32 SendInput + UIA interaction
-      builtin.py                    # Default M4 tool registration factory (19 tools)
+      document_tools.py             # M5 authorized document reading, creation & PPTX generation
+      builtin.py                    # Default M5 tool registration factory (24 tools)
   tests/
     test_actions.py                 # Core local action & boundary checks
     test_controller.py              # Policy, idempotency, timeouts, cancellation tests
@@ -49,6 +67,7 @@ AURIX/
     test_m4_3_ui_recognition.py     # M4.3 UIA & visual fallback tests
     test_m4_4_and_m4_5_interaction.py # M4.4/M4.5 desktop interaction & Observe-Act-Verify tests
     test_m4_6_acceptance_and_voice.py # M4.6 end-to-end mocked voice & 10 acceptance scenarios
+    test_m5_planner_and_orchestrator.py # M5 planner, validator, replanner & 10 workflows
 ```
 
 ---
@@ -84,7 +103,7 @@ Copy-Item .env.example .env
 
 ---
 
-## Capabilities (19 Registered Tools)
+## Capabilities (24 Registered Tools)
 
 Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) with schema and policy validation:
 
@@ -100,6 +119,10 @@ Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) 
 * **YouTube & Media Control (`aurix/tools/youtube_tools.py`):**
   * `youtube_play` — Search YouTube, select best result, handle autoplay restrictions, and verify `<video>` time progression.
   * `youtube_control` — `pause`, `resume`, `mute`, `unmute`, `volume`, `next`, `status` with post-action `<video>` verification.
+* **Autonomous Task Planning & Document Execution (`aurix/planner/*`, `aurix/orchestrator/*`, `aurix/tools/document_tools.py`):**
+  * `run_autonomous_task` — Decompose complex goals into dependency-ordered plans, validate DAG/security rules, execute with progress updates, verify postconditions, and dynamically replan on failures.
+  * `manage_task_execution` — Control active multi-step tasks (`continue`, `stop`, `cancel`, `skip`, `try_another_way`, `approve`, `deny`, `explain`).
+  * `read_document`, `create_document`, `create_presentation` — Read `.txt`/`.md`/`.csv`/`.json`/`.docx`/`.pdf` files safely, create verified `.txt`/`.md`/`.docx` outputs, and build/verify/open `.pptx` presentations.
 * **Screen Vision & Desktop UI Interaction (`aurix/vision/*`, `aurix/tools/desktop_interaction.py`):**
   * `inspect_screen` — Permission-gated, in-memory screen capture (`active_window`, `monitor`, `region`, `full_virtual`) with DPI scaling and Gemini multimodal analysis (`GEMINI_VISION_MODEL=gemini-2.5-flash`), secret/password redaction, and uncertainty reporting.
   * `inspect_ui_elements` — Inspect accessible UIA controls (buttons, inputs, checkboxes, menus, lists) in the active window without sending screenshots to the cloud (password fields redacted).
