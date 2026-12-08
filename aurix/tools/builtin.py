@@ -75,6 +75,7 @@ def create_default_registry(
             capture_engine=capture_engine,
             visual_analyzer=visual_analyzer,
             ui_recognition=ui_recognition,
+            window_focuser=lambda target: apps.manage_window("focus", target=target, action_id="focus-pre").ok,
         )
 
     registry = ToolRegistry()
@@ -401,7 +402,10 @@ def create_default_registry(
             description=(
                 "Interact with visible desktop UI elements using Observe-Act-Verify (UI Automation first, "
                 "coordinate fallback when needed). Supports click, double_click, right_click, type, "
-                "shortcut, scroll, move, and select. Sensitive actions require confirmed=true."
+                "shortcut, scroll, move, and select. Use action='type' with expected_window (e.g. "
+                "'Calculator' with value='12*10=' or 'Notepad' with value='...') to enter text or "
+                "calculations directly into the application and read back observed UI updates. "
+                "Sensitive actions require confirmed=true."
             ),
             params=(
                 ToolParam(

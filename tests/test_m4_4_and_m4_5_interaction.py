@@ -50,8 +50,8 @@ class _FakeInputBackend:
     def scroll(self, delta_y: int, _x: int | None = None, _y: int | None = None) -> None:
         self.scrolls.append(delta_y)
 
-    def type_text(self, text: str) -> None:
-        self.typed.append(text)
+    def type_text(self, text: str, *, use_virtual_keys: bool = False) -> None:
+        self.typed.append((text, use_virtual_keys))
 
     def press_shortcut(self, shortcut: str) -> None:
         self.shortcuts.append(shortcut)
@@ -185,11 +185,64 @@ class TestM44AndM45DesktopInteraction(unittest.IsolatedAsyncioTestCase):
         # 4. Prepare message typing (no send) & scroll work cleanly.
         typed = await ctrl.interact_ui("type", value="Hello from AURIX", action_id="m4-type")
         self.assertTrue(typed.ok)
-        self.assertEqual(inp.typed, ["Hello from AURIX"])
+        self.assertEqual(inp.typed, [("Hello from AURIX", False)])
 
         scrolled = await ctrl.interact_ui("scroll", delta_y=-480, action_id="m4-scroll")
         self.assertTrue(scrolled.ok)
         self.assertEqual(inp.scrolls, [-480])
+
+    async def test_calculator_auto_focus_virtual_keys_and_observed_display_result(self) -> None:
+        disp_before = UIElementInfo(
+            name="[UNTRUSTED_DATA] Display is 0",
+            control_type="text",
+            raw_control_type="TextControl",
+            automation_id="CalculatorResults",
+            rect=CaptureRect(20, 40, 200, 40),
+            enabled=True,
+            is_password=False,
+            supported_actions=(),
+        )
+        disp_after = UIElementInfo(
+            name="[UNTRUSTED_DATA] Display is 120",
+            control_type="text",
+            raw_control_type="TextControl",
+            automation_id="CalculatorResults",
+            rect=CaptureRect(20, 40, 200, 40),
+            enabled=True,
+            is_password=False,
+            supported_actions=(),
+        )
+
+        # Start on Terminal, then window_focuser switches focus to Calculator.
+        uia = _FakeUIABackend(
+            [
+                UITreeSnapshot("Windows Terminal", CaptureRect(0, 0, 800, 600), ()),
+                UITreeSnapshot("Calculator", CaptureRect(0, 0, 320, 500), (disp_before,)),
+                UITreeSnapshot("Calculator", CaptureRect(0, 0, 320, 500), (disp_after,)),
+            ]
+        )
+        inp = _FakeInputBackend()
+        focused: list[str] = []
+        ctrl = DesktopInteractionController(
+            ScreenCaptureEngine(self.workspace),
+            None,  # type: ignore[arg-type]
+            UIRecognitionEngine(uia_backend=uia),
+            input_backend=inp,
+            window_focuser=lambda target: focused.append(target) or True,
+            verify_delay_seconds=0.02,
+        )
+
+        res = await ctrl.interact_ui(
+            "type",
+            value="12*10=",
+            expected_window="Calculator",
+            action_id="calc-12x10",
+        )
+        self.assertEqual(focused, ["Calculator"])
+        self.assertEqual(res.status, "verified")
+        self.assertEqual(inp.typed, [("12*10=", True)])
+        self.assertIn("Display is 120", res.message)
+        self.assertIn("Display is 120", res.evidence["observed_changes"])
 
 
 if __name__ == "__main__":

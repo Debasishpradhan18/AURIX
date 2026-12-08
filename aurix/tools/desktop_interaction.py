@@ -48,6 +48,18 @@ _VK_CODES: dict[str, int] = {
     **{ch: ord(ch.upper()) for ch in "abcdefghijklmnopqrstuvwxyz0123456789"},
 }
 
+_CALC_VK_CHAR_MAP: dict[str, int] = {
+    **{str(d): 0x30 + d for d in range(10)},
+    "*": 0x6A,   # VK_MULTIPLY
+    "x": 0x6A,
+    "+": 0x6B,   # VK_ADD
+    "-": 0x6D,   # VK_SUBTRACT
+    ".": 0x6E,   # VK_DECIMAL
+    "/": 0x6F,   # VK_DIVIDE
+    "=": 0x0D,   # VK_RETURN
+    "\n": 0x0D,
+}
+
 _ALLOWED_SHORTCUTS: frozenset[str] = frozenset(
     {
         "enter",
@@ -240,9 +252,14 @@ class Win32InputBackend:
         )
         self._send([ev])
 
-    def type_text(self, text: str) -> None:
+    def type_text(self, text: str, *, use_virtual_keys: bool = False) -> None:
         events: list[_INPUT] = []
         for ch in text:
+            if use_virtual_keys and ch.lower() in _CALC_VK_CHAR_MAP:
+                vk = _CALC_VK_CHAR_MAP[ch.lower()]
+                events.append(_INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, None))))
+                events.append(_INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP, 0, None))))
+                continue
             if ch == "\n":
                 vk = _VK_CODES["enter"]
                 events.append(_INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, None))))
@@ -279,6 +296,7 @@ class DesktopInteractionController:
         ui_recognition: UIRecognitionEngine,
         *,
         input_backend: Any | None = None,
+        window_focuser: Callable[[str], bool] | None = None,
         max_retries: int = 1,
         verify_delay_seconds: float = 0.25,
     ) -> None:
@@ -286,6 +304,7 @@ class DesktopInteractionController:
         self.analyzer = visual_analyzer
         self.ui = ui_recognition
         self.input = input_backend or Win32InputBackend()
+        self._window_focuser = window_focuser
         self.max_retries = max(0, int(max_retries))
         self.verify_delay_seconds = max(0.05, float(verify_delay_seconds))
 
@@ -470,24 +489,35 @@ class DesktopInteractionController:
                 error_code="CONFIRMATION_REQUIRED",
             )
 
-        # Observe active window before acting.
+        # Observe active window before acting; if expected_window is not focused yet, try focusing it.
         pre_snap = await asyncio.to_thread(self.ui.inspect_active_window, max_elements=60)
         if expected_window.strip():
             exp_l = expected_window.strip().lower()
             win_l = pre_snap.window_title.lower()
             if pre_snap.uia_available and win_l and exp_l not in win_l:
-                return ActionResult(
-                    action_id=action_id,
-                    tool_name="interact_ui",
-                    status="failed",
-                    ok=False,
-                    message=(
-                        f"Active window '{pre_snap.window_title}' does not match expected window "
-                        f"'{expected_window}'. Focus the target window before interacting."
-                    ),
-                    evidence={"active_window": pre_snap.window_title},
-                    error_code="WINDOW_MISMATCH",
-                )
+                focused = False
+                if self._window_focuser is not None:
+                    try:
+                        focused = bool(await asyncio.to_thread(self._window_focuser, expected_window.strip()))
+                    except Exception:
+                        focused = False
+                if focused:
+                    await asyncio.sleep(0.15)
+                    pre_snap = await asyncio.to_thread(self.ui.inspect_active_window, max_elements=60)
+                    win_l = pre_snap.window_title.lower()
+                if pre_snap.uia_available and win_l and exp_l not in win_l:
+                    return ActionResult(
+                        action_id=action_id,
+                        tool_name="interact_ui",
+                        status="failed",
+                        ok=False,
+                        message=(
+                            f"Active window '{pre_snap.window_title}' does not match expected window "
+                            f"'{expected_window}'. Focus the target window before interacting."
+                        ),
+                        evidence={"active_window": pre_snap.window_title},
+                        error_code="WINDOW_MISMATCH",
+                    )
 
         # Non-element actions: shortcut, scroll, direct type (into focused field), move.
         if act in {"shortcut", "scroll"} or (act == "type" and not target.strip() and x is None):
@@ -673,7 +703,11 @@ class DesktopInteractionController:
                     message="interact_ui action 'type' requires non-empty 'value'.",
                     error_code="INVALID_ARGUMENT",
                 )
-            await asyncio.to_thread(self.input.type_text, value)
+            is_calc = "calculator" in pre_snap.window_title.lower()
+            try:
+                await asyncio.to_thread(self.input.type_text, value, use_virtual_keys=is_calc)
+            except TypeError:
+                await asyncio.to_thread(self.input.type_text, value)
             desc = f"typed {len(value)} character(s)"
         else:
             return ActionResult(
@@ -687,7 +721,7 @@ class DesktopInteractionController:
 
         await asyncio.sleep(self.verify_delay_seconds)
         post_snap = await asyncio.to_thread(self.ui.inspect_active_window, max_elements=60)
-        verified, verify_note = self._verify_transition(
+        verified, verify_note, changes = self._verify_transition_with_changes(
             act=act,
             target="",
             value=value,
@@ -705,6 +739,7 @@ class DesktopInteractionController:
                 "action": act,
                 "window_title": post_snap.window_title or pre_snap.window_title,
                 "verification": verify_note,
+                "observed_changes": changes,
             },
         )
 
@@ -718,29 +753,66 @@ class DesktopInteractionController:
         pre_snap: UITreeSnapshot,
         post_snap: UITreeSnapshot,
     ) -> tuple[bool, str]:
-        """Compare pre/post UIA state to verify whether the expected interface change occurred."""
+        verified, note, _changes = self._verify_transition_with_changes(
+            act=act,
+            target=target,
+            value=value,
+            matched_el=matched_el,
+            pre_snap=pre_snap,
+            post_snap=post_snap,
+        )
+        return verified, note
+
+    def _verify_transition_with_changes(
+        self,
+        *,
+        act: str,
+        target: str,
+        value: str,
+        matched_el: UIElementInfo | None,
+        pre_snap: UITreeSnapshot,
+        post_snap: UITreeSnapshot,
+    ) -> tuple[bool, str, list[str]]:
+        """Compare pre/post UIA state and extract human-readable observed element changes."""
         if act == "move":
-            return True, "Cursor moved."
+            return True, "Cursor moved.", []
         if not post_snap.uia_available and not post_snap.elements:
-            return False, "UIA unavailable for post-action verification."
+            return False, "UIA unavailable for post-action verification.", []
+
+        pre_items = {
+            (e.automation_id, e.control_type, e.rect.left, e.rect.top): (e.name, e.value_preview)
+            for e in pre_snap.elements
+        }
+        changes: list[str] = []
+        for e in post_snap.elements:
+            key = (e.automation_id, e.control_type, e.rect.left, e.rect.top)
+            old = pre_items.get(key)
+            cur = (e.name, e.value_preview)
+            if old != cur:
+                label = (e.value_preview or e.name).replace("[UNTRUSTED_DATA] ", "").strip()
+                if label and label not in changes:
+                    changes.append(label)
+                if len(changes) >= 5:
+                    break
 
         if post_snap.window_title != pre_snap.window_title:
-            return True, f"Window changed to '{post_snap.window_title}'."
+            return True, f"Window changed to '{post_snap.window_title}'.", changes
 
         if act == "type" and value:
             snippet = value.strip()[:20].lower()
             for el in post_snap.elements:
                 if snippet and snippet in el.value_preview.lower():
-                    return True, "Confirmed typed text in UI input field."
+                    return True, "Confirmed typed text in UI input field.", changes
 
         if matched_el is not None and matched_el.source == "uia" and target.strip():
             still_there, _ = match_ui_element(target, post_snap.elements)
             if still_there is None:
-                return True, f"Target '{target}' closed or navigated away."
+                return True, f"Target '{target}' closed or navigated away.", changes
 
         pre_sig = [(e.name, e.control_type, e.rect.left, e.rect.top, e.value_preview) for e in pre_snap.elements]
         post_sig = [(e.name, e.control_type, e.rect.left, e.rect.top, e.value_preview) for e in post_snap.elements]
         if pre_sig != post_sig:
-            return True, "Observed UI element state/layout update."
+            summary = f" Observed UI updates: {'; '.join(changes)}." if changes else ""
+            return True, f"Observed UI element state/layout update.{summary}", changes
 
-        return False, "No observable UIA change detected."
+        return False, "No observable UIA change detected.", []

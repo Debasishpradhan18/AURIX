@@ -59,24 +59,52 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Preferred browser for web and YouTube automation.",
     )
+    parser.add_argument(
+        "--verbose-states",
+        action="store_true",
+        help="Print all low-level audio state transitions (SPEAKING/THINKING/LISTENING).",
+    )
     return parser.parse_args(argv)
 
 
-def _print_event(event: LiveEvent) -> None:
-    if event.kind == "assistant_text":
-        print(event.message, end="", flush=True)
-    elif event.kind == "user_transcript":
-        print(f"\n[You]: {event.message}", flush=True)
-    elif event.kind == "tool":
-        print(f"\n[Tool]: {event.message}", flush=True)
-    elif event.kind == "tool_result":
-        print(f"[Result]: {event.message}", flush=True)
-    elif event.kind == "audio_state":
-        print(f"\n[State]: {event.message}", flush=True)
-    elif event.kind == "error":
-        print(f"\n[Error]: {event.message}", file=sys.stderr, flush=True)
-    else:
-        print(f"\n[AURIX]: {event.message}", flush=True)
+class _ConsolePrinter:
+    """Formats streaming assistant text, transcripts, tools, and privacy notices cleanly."""
+
+    def __init__(self, *, verbose_states: bool = False) -> None:
+        self.verbose_states = verbose_states
+        self._in_assistant_stream = False
+
+    def _end_assistant_stream(self) -> None:
+        if self._in_assistant_stream:
+            print("", flush=True)
+            self._in_assistant_stream = False
+
+    def __call__(self, event: LiveEvent) -> None:
+        if event.kind == "assistant_text":
+            if not self._in_assistant_stream:
+                print("\n[AURIX]: ", end="", flush=True)
+                self._in_assistant_stream = True
+            print(event.message, end="", flush=True)
+            return
+
+        if event.kind == "audio_state":
+            important = event.message in {"MUTED", "INTERRUPTED", "IDLE"}
+            if self.verbose_states or important:
+                self._end_assistant_stream()
+                print(f"[State]: {event.message}", flush=True)
+            return
+
+        self._end_assistant_stream()
+        if event.kind == "user_transcript":
+            print(f"[You]: {event.message}", flush=True)
+        elif event.kind == "tool":
+            print(f"[Tool]: {event.message}", flush=True)
+        elif event.kind == "tool_result":
+            print(f"[Result]: {event.message}", flush=True)
+        elif event.kind == "error":
+            print(f"[Error]: {event.message}", file=sys.stderr, flush=True)
+        else:
+            print(f"[AURIX]: {event.message}", flush=True)
 
 
 def _print_devices() -> int:
@@ -217,7 +245,7 @@ async def _run_async(args: argparse.Namespace) -> int:
         audio=audio,
         registry=registry,
         text_only=args.text_only,
-        on_event=_print_event,
+        on_event=_ConsolePrinter(verbose_states=bool(args.verbose_states)),
     )
     manager_ref["manager"] = manager
 
