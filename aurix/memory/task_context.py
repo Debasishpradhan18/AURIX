@@ -1,11 +1,11 @@
-"""In-session task context manager (tracks active plan, step results, and follow-up state)."""
+"""In-session short-term context manager (active task state, turn rolling summary, and follow-up references)."""
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
 import re
-from typing import Any, Iterable
+from typing import Any
 
 from aurix.actions import ActionResult
 from aurix.planner.task_models import ExecutionPlan
@@ -17,29 +17,60 @@ _PLACEHOLDER_RE = re.compile(r"\{\{([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)\}\}")
 
 @dataclass(slots=True)
 class TaskContextManager:
-    """Tracks active autonomous task state, completed outputs, and recent session turns."""
+    """Tracks short-term conversation context, active task state, and object references."""
 
     secrets_to_redact: tuple[str, ...] = ()
     active_plan: ExecutionPlan | None = None
     step_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    recent_turns: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=20))
+    recent_turns: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=12))
     execution_logs: list[dict[str, Any]] = field(default_factory=list)
     paused_reason: str | None = None
+    current_objective: str | None = None
+    conversation_summary: str = ""
+    referenced_objects: dict[str, str] = field(default_factory=dict)
+    max_summary_chars: int = 900
 
     def set_plan(self, plan: ExecutionPlan) -> None:
         """Start tracking a new ExecutionPlan for the current session."""
         self.active_plan = plan
+        self.current_objective = plan.objective
         self.step_outputs.clear()
         self.paused_reason = None
 
     def record_turn(self, role: str, text: str) -> None:
-        """Store a concise in-session turn with secret redaction."""
+        """Store a concise in-session turn with secret redaction and rolling summarization."""
         safe = redact_secrets(text.strip(), self.secrets_to_redact)
-        if safe:
-            self.recent_turns.append((role, safe[:400]))
+        if not safe:
+            return
+
+        # Compact oldest turn into rolling summary when deque is full
+        if self.recent_turns.maxlen and len(self.recent_turns) >= self.recent_turns.maxlen:
+            old_role, old_text = self.recent_turns[0]
+            self._append_to_summary(f"{old_role}: {old_text[:120]}")
+
+        self.recent_turns.append((role, safe[:400]))
+
+    def _append_to_summary(self, snippet: str) -> None:
+        combined = f"{self.conversation_summary} | {snippet}".strip(" |") if self.conversation_summary else snippet
+        if len(combined) > self.max_summary_chars:
+            # Keep the most recent portion at sentence/separator boundary
+            trimmed = combined[-self.max_summary_chars :]
+            sep = trimmed.find(" | ")
+            combined = trimmed[sep + 3 :] if sep != -1 else trimmed
+        self.conversation_summary = combined
+
+    def summarize_turns(self) -> str:
+        """Return a compact short-term summary combining rolling summary and active turns."""
+        parts: list[str] = []
+        if self.conversation_summary:
+            parts.append(f"Earlier in session: {self.conversation_summary}")
+        if self.recent_turns:
+            tail = [f"{r}: {t[:120]}" for r, t in list(self.recent_turns)[-4:]]
+            parts.append("Recent turns: " + " | ".join(tail))
+        return "\n".join(parts)
 
     def record_step_result(self, step_id: str, result: ActionResult) -> None:
-        """Store observable outputs/artifacts for dependent step template resolution."""
+        """Store observable outputs/artifacts for dependent step resolution and follow-ups."""
         first_artifact = result.artifact_paths[0] if result.artifact_paths else ""
         extracted_text = (
             result.evidence.get("text")
@@ -62,6 +93,17 @@ class TaskContextManager:
             "summary": summary_text,
             "evidence": dict(result.evidence),
         }
+
+        # Update follow-up object references safely
+        if first_artifact:
+            self.referenced_objects["last_file"] = first_artifact
+        if result.evidence.get("app_name"):
+            self.referenced_objects["last_app"] = str(result.evidence["app_name"])
+        if result.evidence.get("url"):
+            self.referenced_objects["last_url"] = str(result.evidence["url"])
+        if result.evidence.get("query"):
+            self.referenced_objects["last_query"] = str(result.evidence["query"])
+
         self.execution_logs.append(
             {
                 "step_id": step_id,
@@ -93,6 +135,16 @@ class TaskContextManager:
                 resolved[key] = val
         return resolved
 
+    def build_context_snapshot(self) -> dict[str, Any]:
+        """Return compact session snapshot for prompts, tools, and episodic recording."""
+        return {
+            "current_objective": self.current_objective,
+            "conversation_summary": self.conversation_summary,
+            "recent_turns": list(self.recent_turns),
+            "referenced_objects": dict(self.referenced_objects),
+            "active_plan_summary": self.explain_current_state(),
+        }
+
     def explain_current_state(self) -> str:
         """Return a natural-language summary of objective, completed, and pending steps."""
         if self.active_plan is None:
@@ -108,3 +160,14 @@ class TaskContextManager:
         if self.paused_reason:
             parts.append(f"Paused reason: {self.paused_reason}")
         return " ".join(parts)
+
+    def clear_session(self) -> None:
+        """Reset ephemeral short-term state without touching persistent long-term memory."""
+        self.active_plan = None
+        self.step_outputs.clear()
+        self.recent_turns.clear()
+        self.execution_logs.clear()
+        self.paused_reason = None
+        self.current_objective = None
+        self.conversation_summary = ""
+        self.referenced_objects.clear()

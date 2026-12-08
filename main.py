@@ -214,12 +214,14 @@ async def _run_async(args: argparse.Namespace) -> int:
     def _on_progress(update: ProgressUpdate) -> None:
         print(f"\n[Progress | {update.state.value}]: {update.message}", flush=True)
 
+    memory_mgr = getattr(registry, "memory_manager", None)
     orchestrator = OrchestrationEngine(
         registry=registry,
         controller=controller,
         intent_analyzer=IntentAnalyzer(config=config),
         planner=TaskPlanner(registry, config=config),
         context=TaskContextManager(secrets_to_redact=(config.api_key,) if config.api_key else ()),
+        memory_manager=memory_mgr,
         on_progress=_on_progress,
     )
     attach_orchestrator_tools(registry, orchestrator)
@@ -264,12 +266,13 @@ async def _run_async(args: argparse.Namespace) -> int:
         audio=audio,
         registry=registry,
         orchestrator=orchestrator,
+        memory_manager=memory_mgr,
         text_only=args.text_only,
         on_event=_ConsolePrinter(verbose_states=bool(args.verbose_states)),
     )
     manager_ref["manager"] = manager
 
-    print(f"AURIX M3 starting with {len(registry.tool_names)} registered tools.")
+    print(f"AURIX M6 starting with {len(registry.tool_names)} registered tools.")
     if not args.text_only:
         print(
             f"Audio mode: {config.duplex_mode} | Browser: {config.browser_preference} | "

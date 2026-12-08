@@ -54,8 +54,13 @@ class TaskPlanner:
         self._client_factory = client_factory
         self.use_llm = use_llm
 
-    def create_plan(self, intent: IntentAnalysis) -> ExecutionPlan:
-        """Build a structured ExecutionPlan using registered tools."""
+    def create_plan(
+        self,
+        intent: IntentAnalysis,
+        *,
+        memory_hints: dict[str, Any] | None = None,
+    ) -> ExecutionPlan:
+        """Build a structured ExecutionPlan using registered tools and optional memory context."""
         plan_id = f"plan-{uuid.uuid4().hex[:10]}"
 
         if intent.is_unsupported:
@@ -68,11 +73,13 @@ class TaskPlanner:
             )
 
         if self.use_llm and self.config is not None and genai is not None and types is not None:
-            llm_plan = self._try_llm_plan(plan_id, intent)
+            llm_plan = self._try_llm_plan(plan_id, intent, memory_hints=memory_hints)
             if llm_plan is not None:
                 return llm_plan
 
-        steps = self._synthesize_steps(intent)
+        steps = self._synthesize_steps(intent, memory_hints=memory_hints)
+        if not steps and memory_hints and memory_hints.get("matched_procedure") and not intent.missing_info:
+            steps = self._steps_from_procedure(memory_hints["matched_procedure"])
         if not steps and not intent.missing_info:
             return ExecutionPlan(
                 plan_id=plan_id,
@@ -95,7 +102,39 @@ class TaskPlanner:
             estimated_seconds=round(est, 1),
         )
 
-    def _try_llm_plan(self, plan_id: str, intent: IntentAnalysis) -> ExecutionPlan | None:
+    def _steps_from_procedure(self, proc_dict: dict[str, Any]) -> list[PlanStep]:
+        raw_steps = proc_dict.get("steps") or []
+        steps: list[PlanStep] = []
+        for idx, raw in enumerate(raw_steps, start=1):
+            if not isinstance(raw, dict):
+                continue
+            tool_name = str(raw.get("tool_name", "")).strip()
+            spec = self.registry.get(tool_name)
+            if spec is None:
+                # Never bypass registry if a stored procedure references a missing/unregistered tool
+                return []
+            steps.append(
+                PlanStep(
+                    step_id=str(raw.get("step_id") or f"s{idx}"),
+                    description=str(raw.get("description") or f"Execute {tool_name}"),
+                    tool_name=tool_name,
+                    tool_args=dict(raw.get("tool_args") or {}),
+                    depends_on=list(raw.get("depends_on") or []),
+                    expected_outcome=str(raw.get("expected_outcome") or ""),
+                    risk_level=spec.risk_level,
+                    timeout_seconds=spec.timeout_seconds or 20.0,
+                    spoken_progress=str(raw.get("description") or f"Running {tool_name}"),
+                )
+            )
+        return steps
+
+    def _try_llm_plan(
+        self,
+        plan_id: str,
+        intent: IntentAnalysis,
+        *,
+        memory_hints: dict[str, Any] | None = None,
+    ) -> ExecutionPlan | None:
         assert self.config is not None and genai is not None and types is not None
         try:
             client = (
@@ -108,10 +147,17 @@ class TaskPlanner:
                 for name in self.registry.tool_names
                 if self.registry.get(name) is not None
             ]
+            memory_block = ""
+            if memory_hints:
+                memory_block = (
+                    f"User preferences & relevant memories: "
+                    f"{json.dumps({k: v for k, v in memory_hints.items() if v}, default=str)}\n"
+                )
             prompt = (
                 f"Objective: {intent.objective}\n"
                 f"Intent category: {intent.category}\n"
                 f"Entities: {json.dumps(intent.entities)}\n"
+                f"{memory_block}"
                 f"Allowed tools:\n" + "\n".join(tool_catalog) + "\n"
                 "Create a minimal ordered multi-step plan using ONLY the allowed tools above. "
                 "Do not emit arbitrary code or shell commands."
@@ -157,20 +203,53 @@ class TaskPlanner:
         except Exception:
             return None
 
-    def _synthesize_steps(self, intent: IntentAnalysis) -> list[PlanStep]:
+    @staticmethod
+    def _preferred_folder(ent: dict[str, Any], memory_hints: dict[str, Any] | None, fallback: str = "documents") -> str:
+        explicit = str(ent.get("folder", "")).strip().lower()
+        if explicit and explicit != fallback:
+            return explicit
+        if ent.get("folder_explicit"):
+            return explicit or fallback
+        if memory_hints:
+            for source_key in ("preferred_save_location", "authorized_project_directory"):
+                val = str(memory_hints.get(source_key) or "").lower()
+                for folder_name in ("desktop", "downloads", "workspace", "documents"):
+                    if folder_name in val:
+                        return folder_name
+        return explicit or fallback
+
+    @staticmethod
+    def _preferred_browser(memory_hints: dict[str, Any] | None) -> str | None:
+        if not memory_hints:
+            return None
+        raw = str(memory_hints.get("preferred_browser") or "").strip().lower()
+        if raw in {"chrome", "edge", "brave", "chromium"}:
+            return raw
+        return None
+
+    def _synthesize_steps(
+        self,
+        intent: IntentAnalysis,
+        *,
+        memory_hints: dict[str, Any] | None = None,
+    ) -> list[PlanStep]:
         cat = intent.category
         ent = intent.entities
+        pref_browser = self._preferred_browser(memory_hints)
 
         if cat == "media_playback":
             query = str(ent.get("query", "")).strip()
             if not query:
                 return []
+            yt_args: dict[str, Any] = {"query": query}
+            if pref_browser:
+                yt_args["browser"] = pref_browser
             return [
                 PlanStep(
                     step_id="s1",
                     description=f"Search YouTube and play '{query}'",
                     tool_name="youtube_play",
-                    tool_args={"query": query},
+                    tool_args=yt_args,
                     expected_outcome="YouTube video playback verified progressing.",
                     spoken_progress=f"I'm opening YouTube to play {query}.",
                     timeout_seconds=25.0,
@@ -204,7 +283,7 @@ class TaskPlanner:
 
         if cat == "notepad_write":
             topic = str(ent.get("topic", "artificial intelligence")).strip()
-            folder = str(ent.get("folder", "documents")).strip()
+            folder = self._preferred_folder(ent, memory_hints, fallback="documents")
             intro = (
                 f"Introduction to {topic.title()}\n\n"
                 f"{topic.title()} enables computers to learn from data, recognize patterns, "
@@ -242,7 +321,7 @@ class TaskPlanner:
 
         if cat == "document_summarize":
             query = str(ent.get("query", "report")).strip()
-            folder = str(ent.get("folder", "documents")).strip()
+            folder = self._preferred_folder(ent, memory_hints, fallback="documents")
             return [
                 PlanStep(
                     step_id="s1",
@@ -278,15 +357,18 @@ class TaskPlanner:
 
         if cat == "web_research":
             query = str(ent.get("query", "")).strip()
-            folder = str(ent.get("folder", "documents")).strip()
+            folder = self._preferred_folder(ent, memory_hints, fallback="documents")
             if not query:
                 return []
+            search_args: dict[str, Any] = {"query": query}
+            if pref_browser:
+                search_args["browser"] = pref_browser
             steps = [
                 PlanStep(
                     step_id="s1",
                     description=f"Search Google for '{query}'",
                     tool_name="browser_search_google",
-                    tool_args={"query": query},
+                    tool_args=search_args,
                     expected_outcome="Search results retrieved.",
                     spoken_progress=f"I'm searching for {query}.",
                     timeout_seconds=25.0,
@@ -361,7 +443,7 @@ class TaskPlanner:
 
         if cat == "presentation_create":
             topic = str(ent.get("topic", "Python programming")).strip()
-            folder = str(ent.get("folder", "documents")).strip()
+            folder = self._preferred_folder(ent, memory_hints, fallback="documents")
             slides_payload = json.dumps(
                 [
                     {"title": topic.title(), "bullets": ["Prepared by AURIX", "Key Concepts & Practical Applications"]},

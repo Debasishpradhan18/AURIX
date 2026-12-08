@@ -274,8 +274,8 @@ class IntentAnalyzer:
                 constraints=constraints,
             )
 
-        # 7. Web research & report
-        if any(w in lower for w in ("search", "research")) and any(w in lower for w in ("report", "tutorials", "summary")):
+        # 7. Web research & search
+        if any(w in lower for w in ("search", "research")) and any(w in lower for w in ("report", "tutorials", "summary", "google", "web", "online")):
             q_match = re.search(r"(?:search(?:\s+google)?(?:\s+for)?|research)\s+(.+?)(?:\s+and\s+(?:prepare|write|create)|$)", cleaned, re.I)
             query = q_match.group(1).strip(" .") if q_match else cleaned
             return IntentAnalysis(

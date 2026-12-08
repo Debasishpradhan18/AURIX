@@ -1,6 +1,6 @@
-# AURIX — Windows Desktop Voice Agent (M5 Autonomous Task Planning & Execution)
+# AURIX — Windows Desktop Voice Agent (M6 Long-Term Memory & Personal Intelligence)
 
-**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, document/presentation tooling (`python-pptx`, `python-docx`, `pypdf`), and an autonomous M5 planning, verification, and replanning engine.
+**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, document/presentation tooling (`python-pptx`, `python-docx`, `pypdf`), an autonomous M5 planning/verification/replanning engine, and M6 persistent SQLite + FTS5 long-term, episodic, semantic, and procedural memory.
 
 ---
 
@@ -26,7 +26,12 @@ AURIX/
     live.py                         # Gemini Live adapter, echo-safe streaming, barge-in, tool dispatch
     memory/
       __init__.py
-      task_context.py               # M5 in-session task state, step outputs, and log redaction
+      models.py                     # M6 MemoryRecord, EpisodicRecord, ProceduralRecord schemas
+      store.py                      # M6 SQLite WAL + FTS5 persistence & retention storage
+      semantic.py                   # M6 FTS5 + vector cosine + recency/confidence retrieval
+      extractor.py                  # M6 privacy-aware preference/sensitivity classification
+      manager.py                    # M6 centralized MemoryManager & planner context builder
+      task_context.py               # M5/M6 in-session state, rolling summary & object refs
     planner/
       __init__.py
       task_models.py                # M5 ExecutionPlan, PlanStep, RetryPolicy data models
@@ -54,7 +59,8 @@ AURIX/
       youtube_tools.py              # YouTube search, autoplay handling, verified media playback control
       desktop_interaction.py        # M4.4/M4.5 Observe-Act-Verify Win32 SendInput + UIA interaction
       document_tools.py             # M5 authorized document reading, creation & PPTX generation
-      builtin.py                    # Default M5 tool registration factory (24 tools)
+      memory_tools.py               # M6 async voice tools for memory recall, storage & history
+      builtin.py                    # Default M6 tool registration factory (32 tools)
   tests/
     test_actions.py                 # Core local action & boundary checks
     test_controller.py              # Policy, idempotency, timeouts, cancellation tests
@@ -68,6 +74,7 @@ AURIX/
     test_m4_4_and_m4_5_interaction.py # M4.4/M4.5 desktop interaction & Observe-Act-Verify tests
     test_m4_6_acceptance_and_voice.py # M4.6 end-to-end mocked voice & 10 acceptance scenarios
     test_m5_planner_and_orchestrator.py # M5 planner, validator, replanner & 10 workflows
+    test_m6_memory_and_personalization.py # M6 SQLite persistence, FTS5, privacy, planner & 8 tools
 ```
 
 ---
@@ -103,7 +110,7 @@ Copy-Item .env.example .env
 
 ---
 
-## Capabilities (24 Registered Tools)
+## Capabilities (32 Registered Tools)
 
 Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) with schema and policy validation:
 
@@ -127,6 +134,8 @@ Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) 
   * `inspect_screen` — Permission-gated, in-memory screen capture (`active_window`, `monitor`, `region`, `full_virtual`) with DPI scaling and Gemini multimodal analysis (`GEMINI_VISION_MODEL=gemini-2.5-flash`), secret/password redaction, and uncertainty reporting.
   * `inspect_ui_elements` — Inspect accessible UIA controls (buttons, inputs, checkboxes, menus, lists) in the active window without sending screenshots to the cloud (password fields redacted).
   * `interact_ui` — Observe-Act-Verify desktop interaction (`click`, `double_click`, `right_click`, `type`, `shortcut`, `scroll`, `move`, `select`), preferring Windows UI Automation semantic patterns first and falling back to DPI-aware Win32 `SendInput` coordinates only when needed. Sensitive targets (`send`, `submit`, `pay`, `delete`, `alt+f4`) require explicit confirmation (`confirmed=true`).
+* **Long-Term Memory & Personalization (`aurix/memory/*`, `aurix/tools/memory_tools.py`):**
+  * `remember_information`, `recall_information`, `update_memory`, `forget_information`, `search_memory`, `list_memories`, `get_task_history`, `retrieve_user_preferences` — Persistent local SQLite + FTS5 memory across restarts (`workspace/aurix_memory.db` by default), conflict/duplicate resolution, episodic timeframe queries (`today`, `yesterday`, `last_week`), preference-informed planning, procedural step revalidation, secret blocking, and explicit confirmation gates for sensitive info or bulk wipe.
 * **System & Workspace Control (`aurix/tools/system_tools.py`, `aurix/actions.py`):**
   * `control_volume` — Verified Windows master volume (`get`, `set`, `up`, `down`, `mute`, `unmute`) via `pycaw`.
   * `open_folder` — Open authorized folders (`workspace`, `desktop`, `documents`, `downloads`, `pictures`, `music`, `videos`).

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from aurix.actions import ActionExecutor
 from aurix.config import AurixConfig
+from aurix.memory.manager import MemoryManager
 from aurix.security import PolicyError, validate_http_url, validate_note_title
 from aurix.tools.browser_tools import BrowserController
 from aurix.tools.desktop_interaction import DesktopInteractionController
 from aurix.tools.document_tools import DocumentController
+from aurix.tools.memory_tools import MemoryToolController
 from aurix.tools.registry import ToolParam, ToolRegistry, ToolSpec
 from aurix.tools.system_tools import SystemController
 from aurix.tools.windows_apps import WindowsAppManager
@@ -43,10 +46,11 @@ def create_default_registry(
     youtube_controller: YouTubeMediaController | None = None,
     desktop_controller: DesktopInteractionController | None = None,
     document_controller: DocumentController | None = None,
+    memory_manager: MemoryManager | None = None,
     on_media_state_change: Callable[[bool], None] | None = None,
     on_screen_notice: Callable[[str], None] | None = None,
 ) -> ToolRegistry:
-    """Build and populate the complete AURIX M5 ToolRegistry."""
+    """Build and populate the complete AURIX M6 ToolRegistry."""
     executor = action_executor or ActionExecutor(workspace_dir=config.workspace_dir)
     apps = app_manager or WindowsAppManager(
         app_dirs=config.app_dirs,
@@ -487,7 +491,172 @@ def create_default_registry(
     )
 
     registry.register_closer(browser.close)
+
+    # --- M6 Persistent, Episodic, Semantic & Procedural Memory Tools ---
+    mem_mgr = memory_manager
+    if mem_mgr is None and config.memory_enabled:
+        default_rel = Path("workspace") / "aurix_memory.db"
+        db_path = (
+            config.workspace_dir / "aurix_memory.db"
+            if config.memory_db_path == default_rel and config.workspace_dir != Path("workspace")
+            else config.memory_db_path
+        )
+        mem_mgr = MemoryManager(
+            db_path=db_path,
+            secrets_to_redact=(config.api_key,) if config.api_key else (),
+            max_recall=config.memory_max_recall,
+        )
+    if mem_mgr is not None:
+        attach_memory_tools(registry, mem_mgr)
+        registry.register_closer(mem_mgr.close)
+    registry.memory_manager = mem_mgr  # type: ignore[attr-defined]
     return registry
+
+
+def attach_memory_tools(registry: ToolRegistry, memory_manager: MemoryManager) -> None:
+    """Register M6 voice-accessible persistent memory tools onto `registry`."""
+    mem_tools = MemoryToolController(memory_manager)
+
+    registry.register(
+        ToolSpec(
+            name="remember_information",
+            description=(
+                "Persistently save an authorized user preference, project detail, language choice, "
+                "or explicit personal note into local long-term memory. Set confirmed=true only "
+                "after user explicitly confirms saving sensitive personal details."
+            ),
+            params=(
+                ToolParam("content", "string", "Clear summary of what to remember.", required=True),
+                ToolParam(
+                    "category",
+                    "string",
+                    "Memory category (preference, preferred_app, language, project, authorized_directory, personal_fact, frequent_task, decision, general).",
+                    required=False,
+                    enum=(
+                        "preference",
+                        "preferred_app",
+                        "language",
+                        "project",
+                        "authorized_directory",
+                        "frequent_tool",
+                        "personal_fact",
+                        "frequent_task",
+                        "decision",
+                        "general",
+                    ),
+                ),
+                ToolParam("key", "string", "Optional normalized key for overriding conflicting preferences (e.g. preferred_browser).", required=False),
+                ToolParam("confirmed", "boolean", "Must be true if saving sensitive personal info.", required=False),
+                ToolParam(
+                    "retention_policy",
+                    "string",
+                    "How long to retain this memory.",
+                    required=False,
+                    enum=("permanent", "long_term", "90_days", "30_days", "session"),
+                ),
+            ),
+            handler=mem_tools.remember_information,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="recall_information",
+            description="Recall relevant saved user facts, preferences, projects, or past interactions matching a query.",
+            params=(
+                ToolParam("query", "string", "What to recall.", required=True),
+                ToolParam("category", "string", "Optional memory category filter.", required=False),
+                ToolParam("limit", "integer", "Maximum matches to retrieve (1-20).", required=False),
+            ),
+            handler=mem_tools.recall_information,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="update_memory",
+            description="Update an existing saved memory by its memory_id or matching search phrase.",
+            params=(
+                ToolParam("memory_id_or_query", "string", "Memory ID or search query identifying the memory to update.", required=True),
+                ToolParam("new_content", "string", "Replacement memory text.", required=True),
+                ToolParam("category", "string", "Optional updated category.", required=False),
+                ToolParam("confirmed", "boolean", "True if updating sensitive personal info with permission.", required=False),
+            ),
+            handler=mem_tools.update_memory,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="forget_information",
+            description=(
+                "Delete a specific memory by memory_id or query, or clear all memories when clear_all=true "
+                "and confirmed=true."
+            ),
+            params=(
+                ToolParam("memory_id", "string", "Exact memory_id or episode_id to delete.", required=False),
+                ToolParam("query", "string", "Search phrase identifying the memory to forget.", required=False),
+                ToolParam("category", "string", "Optional category filter.", required=False),
+                ToolParam("clear_all", "boolean", "Set true only to wipe all stored memories.", required=False),
+                ToolParam("confirmed", "boolean", "Must be true when clear_all=true.", required=False),
+            ),
+            handler=mem_tools.forget_information,
+            risk_level="medium",
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="search_memory",
+            description="Perform semantic + full-text search across long-term memories, episodic task history, and verified procedures.",
+            params=(
+                ToolParam("query", "string", "Search query.", required=True),
+                ToolParam("include_episodes", "boolean", "Include past conversation/task summaries.", required=False),
+                ToolParam("include_procedures", "boolean", "Include verified workflows.", required=False),
+                ToolParam("limit", "integer", "Maximum results (1-20).", required=False),
+            ),
+            handler=mem_tools.search_memory,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="list_memories",
+            description="Inspect stored persistent memories safely, optionally filtered by category.",
+            params=(
+                ToolParam("category", "string", "Optional category filter.", required=False),
+                ToolParam("limit", "integer", "Maximum records to list (1-100).", required=False),
+            ),
+            handler=mem_tools.list_memories,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="get_task_history",
+            description=(
+                "Retrieve past completed tasks, conversation summaries, or project sessions "
+                "(e.g., today, yesterday, last_week, or by project/query). Never auto-resumes tasks."
+            ),
+            params=(
+                ToolParam("query", "string", "Optional keyword/topic filter.", required=False),
+                ToolParam("timeframe", "string", "Optional timeframe (today, yesterday, last_week).", required=False),
+                ToolParam("project_name", "string", "Optional project name filter.", required=False),
+                ToolParam("limit", "integer", "Maximum episodes to return (1-20).", required=False),
+            ),
+            handler=mem_tools.get_task_history,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="retrieve_user_preferences",
+            description="Retrieve saved user preferences such as preferred browser, language, save folder, apps, and projects.",
+            params=(),
+            handler=mem_tools.retrieve_user_preferences,
+            timeout_seconds=10.0,
+        )
+    )
 
 
 def attach_orchestrator_tools(registry: ToolRegistry, orchestrator: Any) -> None:

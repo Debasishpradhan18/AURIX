@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from aurix.approvals import ApprovalPolicy
 from aurix.controller import TaskController
+from aurix.memory.manager import MemoryManager
 from aurix.memory.task_context import TaskContextManager
 from aurix.orchestrator.executor import StepExecutor
 from aurix.orchestrator.state import OrchestratorState, ProgressUpdate
@@ -46,6 +47,7 @@ class OrchestrationEngine:
         replanner: DynamicReplanner | None = None,
         context: TaskContextManager | None = None,
         approval_policy: ApprovalPolicy | None = None,
+        memory_manager: MemoryManager | None = None,
         on_progress: Callable[[ProgressUpdate], None] | None = None,
     ) -> None:
         self.registry = registry
@@ -56,6 +58,7 @@ class OrchestrationEngine:
         self.validator = validator or PlanValidator(registry, approval_policy=self.approval_policy)
         self.replanner = replanner or DynamicReplanner(registry, self.validator)
         self.context = context or TaskContextManager()
+        self.memory_manager = memory_manager
         self.executor = StepExecutor(controller)
         self.verifier = StepVerifier()
         self._on_progress = on_progress
@@ -141,7 +144,14 @@ class OrchestrationEngine:
         self._emit(OrchestratorState.PLANNING, f"Planning how to handle: {instruction}")
         active_obj = self.context.active_plan.objective if self.context.active_plan else None
         intent = self.intent_analyzer.analyze(instruction, active_objective=active_obj)
-        plan = self.planner.create_plan(intent)
+        memory_hints: dict[str, Any] | None = None
+        if self.memory_manager is not None:
+            memory_hints = await self.memory_manager.get_planner_context_async(instruction)
+        plan = (
+            self.planner.create_plan(intent, memory_hints=memory_hints)
+            if memory_hints is not None
+            else self.planner.create_plan(intent)
+        )
 
         if plan.unsupported_reason:
             self.context.set_plan(plan)
@@ -364,17 +374,21 @@ class OrchestrationEngine:
             plan.status = "failed"
             msg = f"Task stopped at '{step.description}': {verification.summary}"
             self._emit(OrchestratorState.FAILED, msg, plan_id=plan.plan_id, step_id=step.step_id)
+            await self._record_plan_outcome(plan, msg, [])
             return OrchestrationOutcome(state=OrchestratorState.FAILED, message=msg, plan=plan)
 
         if self._pause_event.is_set():
             plan.status = "paused"
+            msg = self.context.explain_current_state()
+            await self._record_plan_outcome(plan, msg, [])
             return OrchestrationOutcome(
                 state=OrchestratorState.PAUSED,
-                message=self.context.explain_current_state(),
+                message=msg,
                 plan=plan,
             )
         if self._cancel_event.is_set():
             plan.status = "cancelled"
+            await self._record_plan_outcome(plan, "Task cancelled.", [])
             return OrchestrationOutcome(state=OrchestratorState.CANCELLED, message="Task cancelled.", plan=plan)
 
         plan.status = "completed"
@@ -389,9 +403,62 @@ class OrchestrationEngine:
         final_msg = completed_summaries[-1] if completed_summaries else f"Completed: {plan.objective}."
         self._emit(OrchestratorState.COMPLETED, final_msg, plan_id=plan.plan_id)
         self.context.record_turn("assistant", final_msg)
+        await self._record_plan_outcome(plan, final_msg, artifacts)
         return OrchestrationOutcome(
             state=OrchestratorState.COMPLETED,
             message=final_msg,
             plan=plan,
             artifact_paths=artifacts,
         )
+
+    async def _record_plan_outcome(
+        self,
+        plan: ExecutionPlan,
+        summary: str,
+        artifacts: list[str],
+    ) -> None:
+        """Persist authorized episodic summary and verified procedure without blocking voice audio."""
+        if self.memory_manager is None:
+            return
+        try:
+            ep_type = "completed_task" if plan.status == "completed" else (
+                "recoverable_error" if plan.status == "failed" else "execution_outcome"
+            )
+            unfinished = [
+                s.description for s in plan.steps if s.status not in {"completed", "skipped"}
+            ]
+            errors = [
+                f"{s.description}: {s.result_summary}"
+                for s in plan.steps
+                if s.status == "failed"
+            ]
+            await self.memory_manager.record_episode_async(
+                episode_type=ep_type,  # type: ignore[arg-type]
+                title=plan.objective[:120],
+                summary=summary,
+                objective=plan.objective,
+                outcome_status=plan.status,
+                errors=errors,
+                artifact_paths=artifacts,
+                unfinished_steps=unfinished,
+                source="orchestrator",
+            )
+
+            completed_steps = [
+                s for s in plan.steps
+                if s.status == "completed" and s.risk_level != "high"
+            ]
+            if plan.status == "completed" and completed_steps:
+                for step in completed_steps:
+                    await asyncio.to_thread(self.memory_manager.record_tool_usage, step.tool_name)
+                if len(completed_steps) >= 2:
+                    await asyncio.to_thread(
+                        self.memory_manager.save_procedure,
+                        name=f"Procedure: {plan.objective[:80]}",
+                        trigger_summary=plan.objective,
+                        steps=[s.to_dict() for s in completed_steps],
+                        source="verified_execution",
+                        verified=True,
+                    )
+        except Exception:
+            pass

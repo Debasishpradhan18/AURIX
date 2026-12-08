@@ -101,6 +101,7 @@ def build_live_config(
     *,
     text_only: bool = False,
     registry: ToolRegistry | None = None,
+    system_instruction_override: str | None = None,
 ) -> Any:
     """Create the Gemini LiveConnectConfig for voice or text-only fallback mode."""
     if types is None:
@@ -109,7 +110,7 @@ def build_live_config(
     modality = types.Modality.TEXT if text_only else types.Modality.AUDIO
     kwargs: dict[str, Any] = {
         "response_modalities": [modality],
-        "system_instruction": config.system_instruction,
+        "system_instruction": system_instruction_override or config.system_instruction,
         "tools": build_tool_declarations(registry=registry),
     }
     if not text_only and hasattr(types, "RealtimeInputConfig"):
@@ -157,6 +158,7 @@ class LiveSessionManager:
         audio: AudioIO | None = None,
         registry: ToolRegistry | None = None,
         orchestrator: Any | None = None,
+        memory_manager: Any | None = None,
         text_only: bool = False,
         client_factory: Callable[[AurixConfig], Any] | None = None,
         on_event: Callable[[LiveEvent], None] | None = None,
@@ -166,6 +168,7 @@ class LiveSessionManager:
         self.audio = audio
         self.registry = registry or controller.registry
         self.orchestrator = orchestrator
+        self.memory_manager = memory_manager or getattr(self.registry, "memory_manager", None)
         self.text_only = text_only
         self._client_factory = client_factory or _make_default_client
         self._on_event = on_event
@@ -305,6 +308,8 @@ class LiveSessionManager:
         self._set_audio_state(AudioState.THINKING)
         self.controller.set_state(TaskState.THINKING)
         try:
+            if self.orchestrator is not None and hasattr(self.orchestrator, "context"):
+                self.orchestrator.context.record_turn("user", cleaned)
             await self._session.send_realtime_input(text=cleaned)
             return True
         except Exception as exc:
@@ -498,10 +503,14 @@ class LiveSessionManager:
 
         input_tx = getattr(server_content, "input_transcription", None)
         if input_tx is not None and getattr(input_tx, "text", None):
+            if self.orchestrator is not None and hasattr(self.orchestrator, "context"):
+                self.orchestrator.context.record_turn("user", input_tx.text)
             self._emit("user_transcript", input_tx.text)
 
         output_tx = getattr(server_content, "output_transcription", None)
         if output_tx is not None and getattr(output_tx, "text", None):
+            if self.orchestrator is not None and hasattr(self.orchestrator, "context"):
+                self.orchestrator.context.record_turn("assistant", output_tx.text)
             self._emit("assistant_text", output_tx.text)
 
         model_turn = getattr(server_content, "model_turn", None)
@@ -563,10 +572,27 @@ class LiveSessionManager:
             raise ValueError(" ".join(errors))
 
         client = self._client_factory(self.config)
+        sys_instruction = self.config.system_instruction
+        if self.memory_manager is not None:
+            try:
+                prefs = await asyncio.to_thread(self.memory_manager.get_user_preferences)
+                pref_bits = [
+                    f"{k}={prefs[k]}"
+                    for k in ("preferred_browser", "preferred_language", "preferred_save_location", "authorized_project_directory")
+                    if prefs.get(k)
+                ]
+                if pref_bits:
+                    sys_instruction = (
+                        f"{sys_instruction}\n\nKnown authorized user preferences (apply when relevant, "
+                        f"or use recall_information/get_task_history for specifics): {', '.join(pref_bits)}."
+                    )
+            except Exception:
+                pass
         live_config = build_live_config(
             self.config,
             text_only=self.text_only,
             registry=self.registry,
+            system_instruction_override=sys_instruction,
         )
         self._emit("status", f"Connecting to Gemini Live model '{self.config.model}'...")
 
