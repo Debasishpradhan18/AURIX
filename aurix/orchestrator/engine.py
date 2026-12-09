@@ -31,6 +31,7 @@ class OrchestrationOutcome:
     plan: ExecutionPlan | None = None
     artifact_paths: list[str] = field(default_factory=list)
     awaiting_approval_step: PlanStep | None = None
+    automation_suggestion: dict[str, Any] | None = None
 
 
 class OrchestrationEngine:
@@ -48,6 +49,7 @@ class OrchestrationEngine:
         context: TaskContextManager | None = None,
         approval_policy: ApprovalPolicy | None = None,
         memory_manager: MemoryManager | None = None,
+        workflow_learner: Any | None = None,
         on_progress: Callable[[ProgressUpdate], None] | None = None,
     ) -> None:
         self.registry = registry
@@ -59,6 +61,7 @@ class OrchestrationEngine:
         self.replanner = replanner or DynamicReplanner(registry, self.validator)
         self.context = context or TaskContextManager()
         self.memory_manager = memory_manager
+        self.workflow_learner = workflow_learner
         self.executor = StepExecutor(controller)
         self.verifier = StepVerifier()
         self._on_progress = on_progress
@@ -403,12 +406,13 @@ class OrchestrationEngine:
         final_msg = completed_summaries[-1] if completed_summaries else f"Completed: {plan.objective}."
         self._emit(OrchestratorState.COMPLETED, final_msg, plan_id=plan.plan_id)
         self.context.record_turn("assistant", final_msg)
-        await self._record_plan_outcome(plan, final_msg, artifacts)
+        suggestion_dict = await self._record_plan_outcome(plan, final_msg, artifacts)
         return OrchestrationOutcome(
             state=OrchestratorState.COMPLETED,
             message=final_msg,
             plan=plan,
             artifact_paths=artifacts,
+            automation_suggestion=suggestion_dict,
         )
 
     async def _record_plan_outcome(
@@ -416,10 +420,18 @@ class OrchestrationEngine:
         plan: ExecutionPlan,
         summary: str,
         artifacts: list[str],
-    ) -> None:
-        """Persist authorized episodic summary and verified procedure without blocking voice audio."""
+    ) -> dict[str, Any] | None:
+        """Persist authorized episodic summary, procedure, and repetitive-workflow check."""
+        suggestion_dict: dict[str, Any] | None = None
+        if self.workflow_learner is not None and plan.status == "completed":
+            try:
+                suggestion = await asyncio.to_thread(self.workflow_learner.observe_completed_plan, plan)
+                if suggestion is not None:
+                    suggestion_dict = suggestion.to_dict()
+            except Exception:
+                pass
         if self.memory_manager is None:
-            return
+            return suggestion_dict
         try:
             ep_type = "completed_task" if plan.status == "completed" else (
                 "recoverable_error" if plan.status == "failed" else "execution_outcome"
@@ -462,3 +474,4 @@ class OrchestrationEngine:
                     )
         except Exception:
             pass
+        return suggestion_dict

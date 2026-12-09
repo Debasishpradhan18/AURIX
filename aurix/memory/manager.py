@@ -457,6 +457,14 @@ class MemoryManager:
     ) -> EpisodicRecord:
         """Persist an authorized episodic record with secret scrubbing."""
         now_iso = created_at or utc_now_iso()
+        if created_at:
+            try:
+                parsed = datetime.fromisoformat(created_at)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                now_iso = parsed.astimezone(timezone.utc).isoformat()
+            except ValueError:
+                now_iso = created_at
         ep = EpisodicRecord(
             episode_id=f"ep-{uuid.uuid4().hex[:10]}",
             episode_type=episode_type,
@@ -485,23 +493,23 @@ class MemoryManager:
         limit: int = 10,
         now: datetime | None = None,
     ) -> list[EpisodicRecord]:
-        """Retrieve episodic task/project/session history across natural timeframes."""
-        ref = now if now is not None else datetime.now(timezone.utc)
+        """Retrieve episodic task/project/session history across local calendar timeframes."""
+        ref = now if now is not None else datetime.now().astimezone()
         if ref.tzinfo is None:
-            ref = ref.replace(tzinfo=timezone.utc)
+            ref = ref.replace(tzinfo=datetime.now().astimezone().tzinfo or timezone.utc)
         start_iso: str | None = None
         end_iso: str | None = None
 
         tf = (timeframe or "").strip().lower()
         if tf in {"today", "completed today"}:
             start_dt = ref.replace(hour=0, minute=0, second=0, microsecond=0)
-            start_iso = start_dt.isoformat()
+            start_iso = start_dt.astimezone(timezone.utc).isoformat()
         elif tf == "yesterday":
             today_start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
-            start_iso = (today_start - timedelta(days=1)).isoformat()
-            end_iso = today_start.isoformat()
+            start_iso = (today_start - timedelta(days=1)).astimezone(timezone.utc).isoformat()
+            end_iso = today_start.astimezone(timezone.utc).isoformat()
         elif tf in {"week", "last_week", "this_week", "recent"}:
-            start_iso = (ref - timedelta(days=7)).isoformat()
+            start_iso = (ref - timedelta(days=7)).astimezone(timezone.utc).isoformat()
 
         if query and not tf and not project_name:
             fts_or_sem = self.retriever.search(

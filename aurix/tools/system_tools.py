@@ -6,6 +6,7 @@ from collections import deque
 from datetime import datetime
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import Any, Callable, Iterable
 
@@ -459,4 +460,175 @@ class SystemController:
                 "disk_total_gb": disk_total_gb,
                 "battery": bat_info,
             },
+        )
+
+    _TYPE_BUCKETS: dict[str, str] = {
+        ".txt": "Documents",
+        ".md": "Documents",
+        ".pdf": "Documents",
+        ".doc": "Documents",
+        ".docx": "Documents",
+        ".csv": "Spreadsheets",
+        ".xls": "Spreadsheets",
+        ".xlsx": "Spreadsheets",
+        ".ppt": "Presentations",
+        ".pptx": "Presentations",
+        ".png": "Images",
+        ".jpg": "Images",
+        ".jpeg": "Images",
+        ".webp": "Images",
+        ".gif": "Images",
+        ".zip": "Archives",
+        ".7z": "Archives",
+        ".rar": "Archives",
+        ".mp3": "Media",
+        ".wav": "Media",
+        ".mp4": "Media",
+    }
+
+    def organize_folder(
+        self,
+        folder: str = "downloads",
+        mode: str = "by_type",
+        preview_only: bool = False,
+        confirmed: bool = False,
+        *,
+        action_id: str,
+    ) -> ActionResult:
+        """Safely preview or organize top-level files inside an authorized directory without overwriting."""
+        org_mode = (mode or "by_type").strip().lower()
+        if org_mode not in {"by_type", "by_date"}:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="organize_folder",
+                status="failed",
+                ok=False,
+                message=f"Unsupported organize mode '{mode}'. Use 'by_type' or 'by_date'.",
+                error_code="INVALID_ARGUMENT",
+            )
+
+        try:
+            root = resolve_authorized_folder(folder, self.workspace_dir, self.allowed_dirs)
+        except PolicyError as exc:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="organize_folder",
+                status="failed",
+                ok=False,
+                message=exc.message,
+                error_code=exc.error_code,
+            )
+
+        if not root.exists() or not root.is_dir():
+            return ActionResult(
+                action_id=action_id,
+                tool_name="organize_folder",
+                status="failed",
+                ok=False,
+                message=f"Target folder '{root}' does not exist.",
+                error_code="FOLDER_NOT_FOUND",
+            )
+
+        planned_moves: list[dict[str, str]] = []
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    entry_path = Path(entry.path)
+                    if _is_reparse_or_symlink(entry_path) or not entry.is_file(follow_symlinks=False):
+                        continue
+                    if entry.name.endswith(".db") or entry.name.endswith(".db-wal") or entry.name.endswith(".db-shm"):
+                        continue
+                    if org_mode == "by_type":
+                        bucket = self._TYPE_BUCKETS.get(entry_path.suffix.lower(), "Other")
+                    else:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                        bucket = datetime.fromtimestamp(mtime).strftime("%Y-%m")
+
+                    dest_dir = root / bucket
+                    dest = dest_dir / entry.name
+                    suffix_idx = 1
+                    while dest.exists():
+                        dest = dest_dir / f"{entry_path.stem}_{suffix_idx}{entry_path.suffix}"
+                        suffix_idx += 1
+                    planned_moves.append(
+                        {
+                            "filename": entry.name,
+                            "source": str(entry_path),
+                            "destination": str(dest),
+                            "bucket": bucket,
+                        }
+                    )
+        except OSError as exc:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="organize_folder",
+                status="failed",
+                ok=False,
+                message=f"Failed scanning '{root.name}': {exc}",
+                error_code="ORGANIZE_SCAN_FAILED",
+            )
+
+        if not planned_moves:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="organize_folder",
+                status="verified",
+                ok=True,
+                message=f"Folder '{root.name}' has no loose files to organize.",
+                evidence={"folder": str(root), "mode": org_mode, "planned_count": 0, "moves": []},
+            )
+
+        if preview_only or not confirmed:
+            preview_lines = [f"- {m['filename']} -> {m['bucket']}/" for m in planned_moves[:8]]
+            return ActionResult(
+                action_id=action_id,
+                tool_name="organize_folder",
+                status="approval_required" if not preview_only else "verified",
+                ok=bool(preview_only),
+                message=(
+                    f"Planned organizing {len(planned_moves)} file(s) in '{root.name}' ({org_mode}):\n"
+                    + "\n".join(preview_lines)
+                    + ("" if preview_only else "\nConfirm to apply these file moves.")
+                ),
+                evidence={
+                    "folder": str(root),
+                    "mode": org_mode,
+                    "planned_count": len(planned_moves),
+                    "planned_moves": planned_moves,
+                },
+                error_code=None if preview_only else "CONFIRMATION_REQUIRED",
+            )
+
+        moved: list[dict[str, str]] = []
+        moved_paths: list[str] = []
+        for item in planned_moves:
+            src = Path(item["source"])
+            dst = Path(item["destination"])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            if not dst.is_file():
+                return ActionResult(
+                    action_id=action_id,
+                    tool_name="organize_folder",
+                    status="failed",
+                    ok=False,
+                    message=f"Move verification failed: '{dst}' not found after moving '{src.name}'.",
+                    error_code="MOVE_VERIFICATION_FAILED",
+                )
+            moved.append(item)
+            moved_paths.append(str(dst))
+
+        return ActionResult(
+            action_id=action_id,
+            tool_name="organize_folder",
+            status="verified",
+            ok=True,
+            message=f"Organized and verified {len(moved)} file(s) inside '{root.name}' ({org_mode}).",
+            evidence={
+                "folder": str(root),
+                "mode": org_mode,
+                "moved_count": len(moved),
+                "moves": moved,
+            },
+            artifact_paths=moved_paths,
         )

@@ -1,6 +1,6 @@
-# AURIX — Windows Desktop Voice Agent (M6 Long-Term Memory & Personal Intelligence)
+# AURIX — Windows Desktop Voice Agent (M7 Self-Learning Workflow Engine)
 
-**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, document/presentation tooling (`python-pptx`, `python-docx`, `pypdf`), an autonomous M5 planning/verification/replanning engine, and M6 persistent SQLite + FTS5 long-term, episodic, semantic, and procedural memory.
+**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, document/spreadsheet/presentation tooling (`python-pptx`, `python-docx`, `pypdf`, CSV/OOXML `.xlsx` + Pillow charts), an autonomous M5 planning/verification/replanning engine, M6 persistent SQLite + FTS5 memory, and an M7 self-learning, versioned workflow engine.
 
 ---
 
@@ -50,17 +50,26 @@ AURIX/
       screen_capture.py             # M4.1 DPI-aware multi-monitor in-memory screen capture
       analyzer.py                   # M4.2 Multimodal Gemini screen analysis + secret scrubbing
       ui_recognition.py             # M4.3 Windows UI Automation + visual fallback recognition
+    workflows/
+      __init__.py
+      models.py                     # M7 ObservationSession, RecognizedAction & WorkflowVersionRecord
+      observer.py                   # M7.1/M7.2 Consented observation & structured action recognition
+      extractor.py                  # M7.3/M7.9 Workflow extraction, diffing & controlled optimization
+      store.py                      # M7.4 Versioned SQLite workflow repository & audit logs
+      learner.py                    # M7.5/M7.6 Repetition detection & approval-gated improvements
+      executor.py                   # M7.5 Parameterized workflow execution via M5 validator/orchestrator
     tools/
       __init__.py
       registry.py                   # Modular schema-driven ToolRegistry for Gemini Live
       windows_apps.py               # Windows app discovery, verified launch, Win32 window control
-      system_tools.py               # Master volume (pycaw), folders, file search, screenshots, sysinfo
+      system_tools.py               # Master volume, folders, file search/organization, screenshots, sysinfo
       browser_tools.py              # Playwright Chrome/Edge/Brave tabs, Google search, visible UI interaction
       youtube_tools.py              # YouTube search, autoplay handling, verified media playback control
       desktop_interaction.py        # M4.4/M4.5 Observe-Act-Verify Win32 SendInput + UIA interaction
-      document_tools.py             # M5 authorized document reading, creation & PPTX generation
+      document_tools.py             # M5/M7 document reading/creation, PPTX decks & CSV/XLSX analysis + charts
       memory_tools.py               # M6 async voice tools for memory recall, storage & history
-      builtin.py                    # Default M6 tool registration factory (32 tools)
+      workflow_tools.py             # M7 async voice tools for workflow observation, running & versioning
+      builtin.py                    # Default M7 tool registration factory (39 tools total)
   tests/
     test_actions.py                 # Core local action & boundary checks
     test_controller.py              # Policy, idempotency, timeouts, cancellation tests
@@ -75,6 +84,7 @@ AURIX/
     test_m4_6_acceptance_and_voice.py # M4.6 end-to-end mocked voice & 10 acceptance scenarios
     test_m5_planner_and_orchestrator.py # M5 planner, validator, replanner & 10 workflows
     test_m6_memory_and_personalization.py # M6 SQLite persistence, FTS5, privacy, planner & 8 tools
+    test_m7_self_learning_workflows.py # M7 observation, extraction, versioning, optimization & 12 tests
 ```
 
 ---
@@ -110,7 +120,7 @@ Copy-Item .env.example .env
 
 ---
 
-## Capabilities (32 Registered Tools)
+## Capabilities (39 Registered Tools)
 
 Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) with schema and policy validation:
 
@@ -129,17 +139,20 @@ Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) 
 * **Autonomous Task Planning & Document Execution (`aurix/planner/*`, `aurix/orchestrator/*`, `aurix/tools/document_tools.py`):**
   * `run_autonomous_task` — Decompose complex goals into dependency-ordered plans, validate DAG/security rules, execute with progress updates, verify postconditions, and dynamically replan on failures.
   * `manage_task_execution` — Control active multi-step tasks (`continue`, `stop`, `cancel`, `skip`, `try_another_way`, `approve`, `deny`, `explain`).
-  * `read_document`, `create_document`, `create_presentation` — Read `.txt`/`.md`/`.csv`/`.json`/`.docx`/`.pdf` files safely, create verified `.txt`/`.md`/`.docx` outputs, and build/verify/open `.pptx` presentations.
+  * `read_document`, `create_document`, `create_presentation`, `analyze_spreadsheet` — Read `.txt`/`.md`/`.csv`/`.json`/`.docx`/`.pdf` files safely, create verified `.txt`/`.md`/`.docx` outputs, build/verify/open `.pptx` presentations, and analyze `.csv`/`.xlsx` spreadsheets with optional verified bar/line/pie chart PNGs.
 * **Screen Vision & Desktop UI Interaction (`aurix/vision/*`, `aurix/tools/desktop_interaction.py`):**
   * `inspect_screen` — Permission-gated, in-memory screen capture (`active_window`, `monitor`, `region`, `full_virtual`) with DPI scaling and Gemini multimodal analysis (`GEMINI_VISION_MODEL=gemini-2.5-flash`), secret/password redaction, and uncertainty reporting.
   * `inspect_ui_elements` — Inspect accessible UIA controls (buttons, inputs, checkboxes, menus, lists) in the active window without sending screenshots to the cloud (password fields redacted).
   * `interact_ui` — Observe-Act-Verify desktop interaction (`click`, `double_click`, `right_click`, `type`, `shortcut`, `scroll`, `move`, `select`), preferring Windows UI Automation semantic patterns first and falling back to DPI-aware Win32 `SendInput` coordinates only when needed. Sensitive targets (`send`, `submit`, `pay`, `delete`, `alt+f4`) require explicit confirmation (`confirmed=true`).
 * **Long-Term Memory & Personalization (`aurix/memory/*`, `aurix/tools/memory_tools.py`):**
   * `remember_information`, `recall_information`, `update_memory`, `forget_information`, `search_memory`, `list_memories`, `get_task_history`, `retrieve_user_preferences` — Persistent local SQLite + FTS5 memory across restarts (`workspace/aurix_memory.db` by default), conflict/duplicate resolution, episodic timeframe queries (`today`, `yesterday`, `last_week`), preference-informed planning, procedural step revalidation, secret blocking, and explicit confirmation gates for sensitive info or bulk wipe.
+* **Self-Learning Workflow Engine (`aurix/workflows/*`, `aurix/tools/workflow_tools.py`):**
+  * `start_workflow_observation`, `control_workflow_observation` — Consent-gated workflow observation with visible active indicator, pause/resume/stop controls (no audio/video recording, passwords/OTPs excluded), and validated step extraction.
+  * `manage_workflows`, `run_workflow`, `improve_workflow` — Persist versioned workflows in local SQLite, suggest automation when tasks repeat (approval required), run workflows with new reusable input parameters after precondition verification, propose feedback/optimization diffs, approve updates, roll back versions, explain failures, and delete workflows.
 * **System & Workspace Control (`aurix/tools/system_tools.py`, `aurix/actions.py`):**
   * `control_volume` — Verified Windows master volume (`get`, `set`, `up`, `down`, `mute`, `unmute`) via `pycaw`.
   * `open_folder` — Open authorized folders (`workspace`, `desktop`, `documents`, `downloads`, `pictures`, `music`, `videos`).
-  * `search_files` — Bounded filename search inside authorized directories (no symlink escapes).
+  * `search_files`, `organize_folder` — Bounded file search and non-overwriting folder organization (`by_type` / `by_date`) inside authorized directories with preview & confirmation gates.
   * `capture_screenshot` — Save PNG into `workspace/screenshots/` only after explicit user permission (`confirmed=true`).
   * `get_system_info` — CPU, RAM, disk, and battery metrics via `psutil`.
   * `get_local_time`, `create_note` — Verified local time and UTF-8 workspace notes without overwriting.

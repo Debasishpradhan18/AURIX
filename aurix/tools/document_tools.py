@@ -2,10 +2,25 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Callable, Iterable
+import xml.etree.ElementTree as ET
+import zipfile
+
+try:
+    from PIL import Image, ImageDraw
+except ImportError:  # pragma: no cover - optional fallback
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+
+try:
+    import openpyxl
+except ImportError:  # pragma: no cover - stdlib OOXML fallback handles .xlsx cleanly
+    openpyxl = None  # type: ignore[assignment]
 
 try:
     from docx import Document as DocxDocument
@@ -383,4 +398,302 @@ class DocumentController:
                 "window_verified": window_verified,
             },
             artifact_paths=[str(target)],
+        )
+
+    @staticmethod
+    def _load_spreadsheet_rows(target: Path) -> tuple[list[str], list[dict[str, str]]]:
+        ext = target.suffix.lower()
+        if ext == ".csv":
+            with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                reader = list(csv.reader(fh))
+            if not reader:
+                return [], []
+            headers = [h.strip() or f"col_{i + 1}" for i, h in enumerate(reader[0])]
+            rows: list[dict[str, str]] = []
+            for raw in reader[1:]:
+                if not any(cell.strip() for cell in raw):
+                    continue
+                row = {
+                    headers[i]: (raw[i].strip() if i < len(raw) else "")
+                    for i in range(len(headers))
+                }
+                rows.append(row)
+            return headers, rows
+
+        if ext == ".xlsx":
+            if openpyxl is not None:
+                wb = openpyxl.load_workbook(str(target), data_only=True, read_only=True)
+                try:
+                    ws = wb.active
+                    raw_rows = list(ws.iter_rows(values_only=True))
+                finally:
+                    wb.close()
+                if not raw_rows:
+                    return [], []
+                headers = [str(c).strip() if c is not None else f"col_{i + 1}" for i, c in enumerate(raw_rows[0])]
+                rows = []
+                for raw in raw_rows[1:]:
+                    if not any(v is not None and str(v).strip() for v in raw):
+                        continue
+                    rows.append(
+                        {
+                            headers[i]: (str(raw[i]).strip() if i < len(raw) and raw[i] is not None else "")
+                            for i in range(len(headers))
+                        }
+                    )
+                return headers, rows
+
+            # Offline stdlib OOXML fallback (.xlsx is standard ZIP XML)
+            with zipfile.ZipFile(str(target), "r") as zf:
+                shared: list[str] = []
+                if "xl/sharedStrings.xml" in zf.namelist():
+                    ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    for si in ss_root.iter():
+                        if si.tag.endswith("}si") or si.tag == "si":
+                            text_parts = [t.text or "" for t in si.iter() if (t.tag.endswith("}t") or t.tag == "t")]
+                            shared.append("".join(text_parts))
+                sheet_name = next(
+                    (n for n in sorted(zf.namelist()) if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
+                    None,
+                )
+                if sheet_name is None:
+                    return [], []
+                sh_root = ET.fromstring(zf.read(sheet_name))
+                grid: list[list[str]] = []
+                for row_el in sh_root.iter():
+                    if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                        continue
+                    cur_row: list[str] = []
+                    for c_el in row_el:
+                        if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                            continue
+                        ctype = c_el.attrib.get("t", "")
+                        val_text = ""
+                        for child in c_el:
+                            if child.tag.endswith("}v") or child.tag == "v":
+                                val_text = child.text or ""
+                            elif child.tag.endswith("}is") or child.tag == "is":
+                                val_text = "".join(t.text or "" for t in child.iter() if t.tag.endswith("}t") or t.tag == "t")
+                        if ctype == "s" and val_text.isdigit():
+                            idx = int(val_text)
+                            val_text = shared[idx] if 0 <= idx < len(shared) else val_text
+                        cur_row.append(val_text.strip())
+                    if any(cur_row):
+                        grid.append(cur_row)
+                if not grid:
+                    return [], []
+                headers = [h or f"col_{i + 1}" for i, h in enumerate(grid[0])]
+                rows = [
+                    {headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers))}
+                    for r in grid[1:]
+                ]
+                return headers, rows
+
+        raise PolicyError("UNSUPPORTED_FORMAT", f"Unsupported spreadsheet format '{ext}'. Use .csv or .xlsx.")
+
+    def _render_chart(
+        self,
+        target: Path,
+        series: dict[str, float],
+        *,
+        chart_type: str,
+        title: str,
+    ) -> Path | None:
+        if Image is None or ImageDraw is None or not series:
+            return None
+        safe_stem = validate_note_title(f"{target.stem}_chart_{chart_type}")[:-4]
+        chart_path = target.parent / f"{safe_stem}.png"
+        idx = 1
+        while chart_path.exists():
+            chart_path = target.parent / f"{safe_stem}_{idx}.png"
+            idx += 1
+
+        width, height = 800, 460
+        img = Image.new("RGB", (width, height), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.text((28, 18), title[:70], fill=(24, 34, 56))
+
+        items = list(series.items())[:12]
+        max_val = max(abs(v) for _, v in items) or 1.0
+        left, top, right, bottom = 70, 64, width - 40, height - 70
+        draw.line([(left, bottom), (right, bottom)], fill=(90, 90, 90), width=2)
+        draw.line([(left, top), (left, bottom)], fill=(90, 90, 90), width=2)
+
+        n = len(items)
+        if chart_type == "pie":
+            total = sum(max(0.0, v) for _, v in items) or 1.0
+            cx, cy, r = (left + right) // 2 - 60, (top + bottom) // 2, min(140, (bottom - top) // 2 - 10)
+            palette = [(52, 120, 246), (16, 185, 129), (245, 158, 11), (239, 68, 68), (139, 92, 246), (14, 165, 233)]
+            start_ang = 0.0
+            for i, (lbl, val) in enumerate(items):
+                sweep = max(0.0, val) / total * 360.0
+                color = palette[i % len(palette)]
+                draw.pieslice([cx - r, cy - r, cx + r, cy + r], start=start_ang, end=start_ang + sweep, fill=color)
+                ly = top + i * 24
+                draw.rectangle([right - 210, ly, right - 196, ly + 14], fill=color)
+                draw.text((right - 190, ly), f"{lbl[:16]}: {val:.1f}", fill=(40, 40, 40))
+                start_ang += sweep
+        elif chart_type == "line":
+            pts: list[tuple[int, int]] = []
+            span_x = max(1, right - left - 40)
+            for i, (lbl, val) in enumerate(items):
+                px = left + 20 + int((i / max(1, n - 1)) * span_x)
+                py = bottom - int((max(0.0, val) / max_val) * (bottom - top - 20))
+                pts.append((px, py))
+                draw.text((px - 18, bottom + 10), str(lbl)[:10], fill=(50, 50, 50))
+            if len(pts) >= 2:
+                draw.line(pts, fill=(37, 99, 235), width=3)
+            for px, py in pts:
+                draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(29, 78, 216))
+        else:
+            slot_w = max(24, (right - left - 20) // max(1, n))
+            bar_w = max(14, int(slot_w * 0.6))
+            for i, (lbl, val) in enumerate(items):
+                x0 = left + 16 + i * slot_w
+                bar_h = int((max(0.0, val) / max_val) * (bottom - top - 20))
+                y0 = bottom - bar_h
+                draw.rectangle([x0, y0, x0 + bar_w, bottom], fill=(59, 130, 246))
+                draw.text((x0, bottom + 8), str(lbl)[:10], fill=(50, 50, 50))
+
+        img.save(str(chart_path), format="PNG")
+        return chart_path if chart_path.is_file() else None
+
+    def analyze_spreadsheet(
+        self,
+        path_or_query: str,
+        folder: str = "documents",
+        metric_column: str = "",
+        group_by: str = "",
+        generate_chart: bool = False,
+        chart_type: str = "bar",
+        *,
+        action_id: str,
+    ) -> ActionResult:
+        """Analyze a .csv or .xlsx spreadsheet in an authorized folder and optionally render a verified chart."""
+        ct = (chart_type or "bar").strip().lower()
+        if ct not in {"bar", "line", "pie"}:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="analyze_spreadsheet",
+                status="failed",
+                ok=False,
+                message=f"Unsupported chart_type '{chart_type}'. Use bar, line, or pie.",
+                error_code="INVALID_ARGUMENT",
+            )
+
+        try:
+            target = self._resolve_existing_file(path_or_query, folder)
+            headers, rows = self._load_spreadsheet_rows(target)
+        except PolicyError as exc:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="analyze_spreadsheet",
+                status="failed",
+                ok=False,
+                message=exc.message,
+                error_code=exc.error_code,
+            )
+        except Exception as exc:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="analyze_spreadsheet",
+                status="failed",
+                ok=False,
+                message=f"Failed to read spreadsheet '{path_or_query}': {exc}",
+                error_code="SPREADSHEET_ERROR",
+            )
+
+        if not headers or not rows:
+            return ActionResult(
+                action_id=action_id,
+                tool_name="analyze_spreadsheet",
+                status="failed",
+                ok=False,
+                message=f"Spreadsheet '{target.name}' contains no data rows.",
+                error_code="EMPTY_SPREADSHEET",
+            )
+
+        numeric_stats: dict[str, dict[str, float]] = {}
+        for col in headers:
+            nums: list[float] = []
+            for r in rows:
+                raw = str(r.get(col, "")).replace(",", "").replace("$", "").strip()
+                if not raw:
+                    continue
+                try:
+                    val = float(raw)
+                    if not math.isnan(val) and not math.isinf(val):
+                        nums.append(val)
+                except ValueError:
+                    continue
+            if nums and len(nums) >= max(1, len(rows) // 2):
+                numeric_stats[col] = {
+                    "count": float(len(nums)),
+                    "sum": round(sum(nums), 3),
+                    "avg": round(sum(nums) / len(nums), 3),
+                    "min": round(min(nums), 3),
+                    "max": round(max(nums), 3),
+                }
+
+        chosen_metric = metric_column.strip() if metric_column.strip() in numeric_stats else (
+            next(iter(numeric_stats), "")
+        )
+        chosen_group = group_by.strip() if group_by.strip() in headers else (
+            next((h for h in headers if h != chosen_metric), headers[0])
+        )
+
+        grouped_totals: dict[str, float] = {}
+        if chosen_metric:
+            for r in rows:
+                gkey = sanitize_untrusted_text(str(r.get(chosen_group, "Unknown")) or "Unknown", max_chars=60)
+                raw = str(r.get(chosen_metric, "")).replace(",", "").replace("$", "").strip()
+                try:
+                    val = float(raw)
+                    grouped_totals[gkey] = round(grouped_totals.get(gkey, 0.0) + val, 3)
+                except ValueError:
+                    continue
+
+        chart_path: Path | None = None
+        if generate_chart and grouped_totals:
+            chart_path = self._render_chart(
+                target,
+                grouped_totals,
+                chart_type=ct,
+                title=f"{target.stem}: {chosen_metric} by {chosen_group}",
+            )
+
+        summary_parts = [
+            f"Analyzed '{target.name}' ({len(rows)} rows, {len(headers)} columns).",
+        ]
+        if numeric_stats:
+            for col, st in list(numeric_stats.items())[:4]:
+                summary_parts.append(f"{col}: sum={st['sum']}, avg={st['avg']}, min={st['min']}, max={st['max']}.")
+        if grouped_totals:
+            top_items = ", ".join(f"{k}={v}" for k, v in list(grouped_totals.items())[:5])
+            summary_parts.append(f"By {chosen_group}: {top_items}.")
+        if chart_path is not None:
+            summary_parts.append(f"Generated verified {ct} chart at '{chart_path.name}'.")
+
+        summary_text = sanitize_untrusted_text(_scrub_sensitive_text(" ".join(summary_parts)), max_chars=2500)
+        artifacts = [str(target)] + ([str(chart_path)] if chart_path is not None else [])
+        return ActionResult(
+            action_id=action_id,
+            tool_name="analyze_spreadsheet",
+            status="verified",
+            ok=True,
+            message=summary_text,
+            evidence={
+                "filename": target.name,
+                "row_count": len(rows),
+                "headers": headers,
+                "numeric_stats": numeric_stats,
+                "metric_column": chosen_metric,
+                "group_by": chosen_group,
+                "grouped_totals": grouped_totals,
+                "chart_type": ct if chart_path else None,
+                "chart_path": str(chart_path) if chart_path else None,
+                "text": summary_text,
+                "summary": summary_text,
+            },
+            artifact_paths=artifacts,
         )

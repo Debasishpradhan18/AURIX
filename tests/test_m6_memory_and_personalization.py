@@ -364,6 +364,25 @@ class TestM6PlannerOrchestratorAndVoiceTools(unittest.IsolatedAsyncioTestCase):
                 client_factory=lambda _c: _FakeClient(),
             )
             await mgr.run_once()
+
+            # Direct Gemini Live tool completion should also persist into episodic history
+            res = await controller.execute_tool("get_local_time", {}, action_id="live-time-1")
+            await mgr._record_direct_tool_episode("get_local_time", {}, res)
+            ep_list = mem.get_task_history(timeframe="today")
+            self.assertTrue(any("get_local_time" in ep.title for ep in ep_list))
+
+            # Local-timezone (IST +05:30) 'yesterday' query boundary check
+            ist = timezone(timedelta(hours=5, minutes=30))
+            mem.record_episode(
+                episode_type="completed_task",
+                title="Late IST task",
+                summary="Opened YouTube in evening",
+                created_at="2026-12-08T22:00:00+05:30",
+            )
+            ist_now = datetime(2026, 12, 9, 7, 29, tzinfo=ist)
+            yest = mem.get_task_history(timeframe="yesterday", now=ist_now)
+            self.assertTrue(any(ep.title == "Late IST task" for ep in yest))
+
             await registry.close()
             self.assertEqual(len(captured_configs), 1)
             sys_instr = getattr(captured_configs[0], "system_instruction", "")

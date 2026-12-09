@@ -159,6 +159,7 @@ class LiveSessionManager:
         registry: ToolRegistry | None = None,
         orchestrator: Any | None = None,
         memory_manager: Any | None = None,
+        workflow_observer: Any | None = None,
         text_only: bool = False,
         client_factory: Callable[[AurixConfig], Any] | None = None,
         on_event: Callable[[LiveEvent], None] | None = None,
@@ -169,6 +170,7 @@ class LiveSessionManager:
         self.registry = registry or controller.registry
         self.orchestrator = orchestrator
         self.memory_manager = memory_manager or getattr(self.registry, "memory_manager", None)
+        self.workflow_observer = workflow_observer or getattr(self.registry, "workflow_observer", None)
         self.text_only = text_only
         self._client_factory = client_factory or _make_default_client
         self._on_event = on_event
@@ -251,7 +253,13 @@ class LiveSessionManager:
         self._emit("status", "Microphone unmuted.")
 
     def emergency_stop(self) -> None:
-        """Stop playback and cancel queued/running local actions immediately, even offline."""
+        """Stop playback, pause tasks, halt workflow observation, and cancel actions immediately."""
+        if self.workflow_observer is not None:
+            try:
+                if getattr(self.workflow_observer, "is_observing", False) or getattr(self.workflow_observer, "state", "") == "paused":
+                    self.workflow_observer.stop_observation()
+            except Exception:
+                pass
         if self.orchestrator is not None:
             try:
                 self.orchestrator.pause_task("Paused by local emergency stop.")
@@ -442,12 +450,80 @@ class LiveSessionManager:
 
                 fn_resp = _build_function_response(tool_name, call_id, result.to_dict())
                 await session.send_tool_response(function_responses=[fn_resp])
+                await self._record_direct_tool_episode(tool_name, args, result)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._emit("error", f"Tool dispatch error for '{tool_name}': {exc}")
             finally:
                 self._tool_queue.task_done()
+
+    _SKIP_EPISODE_TOOLS: frozenset[str] = frozenset(
+        {
+            "run_autonomous_task",
+            "manage_task_execution",
+            "recall_information",
+            "search_memory",
+            "list_memories",
+            "get_task_history",
+            "retrieve_user_preferences",
+            "remember_information",
+            "update_memory",
+            "forget_information",
+        }
+    )
+
+    async def _record_direct_tool_episode(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        result: Any,
+    ) -> None:
+        """Persist direct Gemini Live tool executions into episodic memory and active workflow observation."""
+        ok = bool(getattr(result, "ok", False))
+        message = str(getattr(result, "message", ""))
+        if self.workflow_observer is not None and getattr(self.workflow_observer, "is_observing", False):
+            try:
+                await asyncio.to_thread(
+                    self.workflow_observer.observe_tool_event,
+                    tool_name,
+                    args,
+                    result_ok=ok,
+                    result_message=message,
+                )
+            except Exception:
+                logger.debug("Workflow observer hook error", exc_info=True)
+
+        if self.memory_manager is None or tool_name in self._SKIP_EPISODE_TOOLS:
+            return
+        status = getattr(result, "status", "")
+        if status in {"approval_required", "cancelled"}:
+            return
+        try:
+            artifacts = list(getattr(result, "artifact_paths", ()) or ())
+            brief_arg = (
+                args.get("app_name")
+                or args.get("query")
+                or args.get("title")
+                or args.get("url")
+                or args.get("folder")
+                or args.get("target")
+                or ""
+            )
+            title = f"{tool_name}: {brief_arg}" if brief_arg else tool_name
+            await self.memory_manager.record_episode_async(
+                episode_type="completed_task" if ok else "recoverable_error",
+                title=title[:120],
+                summary=message,
+                outcome_status="completed" if ok else "failed",
+                errors=[] if ok else [message],
+                artifact_paths=artifacts,
+                source="live_tool",
+            )
+            if ok:
+                await asyncio.to_thread(self.memory_manager.record_tool_usage, tool_name)
+        except Exception:
+            logger.debug("Failed to record direct tool episode", exc_info=True)
 
     async def _enqueue_tool_call(self, fn_call: Any) -> None:
         name = getattr(fn_call, "name", "")

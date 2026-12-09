@@ -16,10 +16,18 @@ from aurix.tools.memory_tools import MemoryToolController
 from aurix.tools.registry import ToolParam, ToolRegistry, ToolSpec
 from aurix.tools.system_tools import SystemController
 from aurix.tools.windows_apps import WindowsAppManager
+from aurix.tools.workflow_tools import WorkflowToolController
 from aurix.tools.youtube_tools import YouTubeMediaController
 from aurix.vision.analyzer import VisualAnalyzer
 from aurix.vision.screen_capture import ScreenCaptureEngine
 from aurix.vision.ui_recognition import UIRecognitionEngine
+from aurix.workflows import (
+    WorkflowExecutionEngine,
+    WorkflowExtractor,
+    WorkflowLearner,
+    WorkflowObservationEngine,
+    WorkflowStore,
+)
 
 
 def _validate_note_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -212,6 +220,24 @@ def create_default_registry(
                 ToolParam("max_results", "integer", "Maximum matches to return (1-50).", required=False),
             ),
             handler=system.search_files,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="organize_folder",
+            description=(
+                "Organize top-level files inside an authorized folder into subfolders (by_type or by_date) "
+                "without overwriting. Previews first and requires confirmed=true before moving files."
+            ),
+            params=(
+                ToolParam("folder", "string", "Authorized folder to organize (default: downloads).", required=False),
+                ToolParam("mode", "string", "Organization mode.", required=False, enum=("by_type", "by_date")),
+                ToolParam("preview_only", "boolean", "If true, preview planned moves without moving files.", required=False),
+                ToolParam("confirmed", "boolean", "Must be true to move files after preview/approval.", required=False),
+            ),
+            handler=system.organize_folder,
+            risk_level="medium",
+            timeout_seconds=20.0,
         )
     )
     registry.register(
@@ -486,6 +512,25 @@ def create_default_registry(
                 ToolParam("open_after", "boolean", "Open the presentation after verifying save.", required=False),
             ),
             handler=docs.create_presentation,
+            timeout_seconds=20.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="analyze_spreadsheet",
+            description=(
+                "Analyze a .csv or .xlsx spreadsheet in an authorized folder (calculate totals, averages, "
+                "grouped sums) and optionally generate a verified bar, line, or pie chart PNG."
+            ),
+            params=(
+                ToolParam("path_or_query", "string", "Spreadsheet filename or query.", required=True),
+                ToolParam("folder", "string", "Authorized folder (default: documents).", required=False),
+                ToolParam("metric_column", "string", "Numeric column to summarize.", required=False),
+                ToolParam("group_by", "string", "Grouping category column.", required=False),
+                ToolParam("generate_chart", "boolean", "Generate a chart image PNG if true.", required=False),
+                ToolParam("chart_type", "string", "Chart type.", required=False, enum=("bar", "line", "pie")),
+            ),
+            handler=docs.analyze_spreadsheet,
             timeout_seconds=20.0,
         )
     )
@@ -795,3 +840,156 @@ def attach_orchestrator_tools(registry: ToolRegistry, orchestrator: Any) -> None
             timeout_seconds=90.0,
         )
     )
+
+
+def attach_workflow_tools(
+    registry: ToolRegistry,
+    orchestrator: Any,
+    *,
+    db_path: Path,
+    workspace_dir: Path,
+    allowed_dirs: tuple[Path, ...] = (),
+    memory_manager: MemoryManager | None = None,
+    secrets_to_redact: tuple[str, ...] = (),
+    on_indicator: Callable[[str], None] | None = None,
+) -> WorkflowToolController:
+    """Register M7 self-learning workflow engine tools onto `registry`."""
+    observer = WorkflowObservationEngine(
+        secrets_to_redact=secrets_to_redact,
+        on_indicator=on_indicator,
+    )
+    extractor = WorkflowExtractor(
+        registry=registry,
+        approval_policy=getattr(orchestrator, "approval_policy", None),
+        secrets_to_redact=secrets_to_redact,
+    )
+    store = WorkflowStore(db_path, secrets_to_redact=secrets_to_redact)
+    learner = WorkflowLearner(
+        store,
+        registry=registry,
+        secrets_to_redact=secrets_to_redact,
+    )
+    wf_executor = WorkflowExecutionEngine(
+        store,
+        orchestrator,
+        workspace_dir=workspace_dir,
+        allowed_dirs=allowed_dirs,
+    )
+    ctrl = WorkflowToolController(
+        observer=observer,
+        extractor=extractor,
+        store=store,
+        learner=learner,
+        executor=wf_executor,
+        memory_manager=memory_manager,
+    )
+
+    orchestrator.workflow_learner = learner
+    registry.workflow_observer = observer  # type: ignore[attr-defined]
+    registry.workflow_store = store  # type: ignore[attr-defined]
+    registry.workflow_learner = learner  # type: ignore[attr-defined]
+    registry.workflow_executor = wf_executor  # type: ignore[attr-defined]
+    registry.register_closer(store.close)
+
+    registry.register(
+        ToolSpec(
+            name="start_workflow_observation",
+            description=(
+                "Start explicit, consented workflow observation with a visible status indicator to learn "
+                "a user demonstration (no audio/video recording, passwords/OTPs excluded). Requires confirmed=true."
+            ),
+            params=(
+                ToolParam("workflow_name", "string", "Name/purpose of the workflow to observe.", required=True),
+                ToolParam("allowed_apps", "string", "Optional comma-separated app names to scope capture.", required=False),
+                ToolParam("confirmed", "boolean", "Must be true only after explicit user consent.", required=False),
+            ),
+            handler=ctrl.start_workflow_observation,
+            risk_level="medium",
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="control_workflow_observation",
+            description=(
+                "Pause, resume, stop immediately, inspect status, or extract & save the active/observed workflow."
+            ),
+            params=(
+                ToolParam(
+                    "action",
+                    "string",
+                    "Observation control command.",
+                    required=True,
+                    enum=("pause", "resume", "stop", "status", "save"),
+                ),
+                ToolParam("save_name", "string", "Optional name when action='save'.", required=False),
+                ToolParam("description", "string", "Optional description when action='save'.", required=False),
+            ),
+            handler=ctrl.control_workflow_observation,
+            timeout_seconds=15.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="manage_workflows",
+            description=(
+                "List saved workflows, inspect steps/versions, delete workflows, view run history, "
+                "explain why a workflow failed, or suggest/create workflows from repeated tasks."
+            ),
+            params=(
+                ToolParam(
+                    "action",
+                    "string",
+                    "Workflow management command.",
+                    required=True,
+                    enum=("list", "inspect", "delete", "history", "why_failed", "suggest", "create_from_suggestion"),
+                ),
+                ToolParam("workflow", "string", "Workflow name or ID (or new name for suggestion).", required=False),
+                ToolParam("version", "integer", "Specific version number for inspect.", required=False),
+                ToolParam("confirmed", "boolean", "Required true when creating from a repetition suggestion.", required=False),
+            ),
+            handler=ctrl.manage_workflows,
+            timeout_seconds=15.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="run_workflow",
+            description=(
+                "Execute a saved, approved reusable workflow with optional JSON input parameters "
+                "(e.g. {\"folder\": \"documents\"}). Validates preconditions, steps, and verification."
+            ),
+            params=(
+                ToolParam("workflow", "string", "Saved workflow name or ID.", required=True),
+                ToolParam("inputs_json", "string", "Optional JSON object overriding workflow parameters.", required=False),
+                ToolParam("approved", "boolean", "True when user explicitly approved consequential steps.", required=False),
+            ),
+            handler=ctrl.run_workflow,
+            timeout_seconds=90.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="improve_workflow",
+            description=(
+                "Propose user-requested workflow fixes or step optimizations, compare two versions, "
+                "approve & activate a draft version, or roll back to a previous version."
+            ),
+            params=(
+                ToolParam(
+                    "action",
+                    "string",
+                    "Versioning/improvement action.",
+                    required=True,
+                    enum=("propose_fix", "optimize", "compare", "approve", "rollback"),
+                ),
+                ToolParam("workflow", "string", "Workflow name or ID.", required=True),
+                ToolParam("feedback", "string", "Natural correction feedback for propose_fix.", required=False),
+                ToolParam("target_version", "integer", "Version number for compare, approve, or rollback.", required=False),
+                ToolParam("confirmed", "boolean", "Must be true to activate a new version (action='approve').", required=False),
+            ),
+            handler=ctrl.improve_workflow,
+            timeout_seconds=15.0,
+        )
+    )
+    return ctrl
