@@ -1,6 +1,6 @@
-# AURIX — Windows Desktop Voice Agent (M7 Self-Learning Workflow Engine)
+# AURIX — Windows Desktop Voice Agent (M8 Wake Word & Futuristic Desktop Interface)
 
-**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), Playwright browser automation, document/spreadsheet/presentation tooling (`python-pptx`, `python-docx`, `pypdf`, CSV/OOXML `.xlsx` + Pillow charts), an autonomous M5 planning/verification/replanning engine, M6 persistent SQLite + FTS5 memory, and an M7 self-learning, versioned workflow engine.
+**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), local wake-word standby, a PySide6 + Qt Quick/QML futuristic desktop interface (`PySide6`), Playwright browser automation, document/spreadsheet/presentation tooling, an autonomous M5 planning/verification/replanning engine, M6 persistent SQLite + FTS5 memory, and an M7 self-learning, versioned workflow engine.
 
 ---
 
@@ -23,7 +23,22 @@ AURIX/
     controller.py                   # Task lifecycle state, timeouts, idempotency, local cancellation
     dsp.py                          # 24->16 kHz speaker reference, NLMS AEC, noise suppression, WebRTC VAD
     audio.py                        # 16 kHz/24 kHz PCM I/O, device selection, AudioState, duplex gating
-    live.py                         # Gemini Live adapter, echo-safe streaming, barge-in, tool dispatch
+    wake_word.py                    # M8 local 'Hey Aurix' wake-word cadence detector, chime & PTT fallback
+    live.py                         # Gemini Live adapter, echo-safe streaming, standby gating, tool dispatch
+    ui/
+      __init__.py
+      events.py                     # M8 thread-safe backend->GUI event bus & 11-state AI Core mapping
+      settings_store.py             # M8 secret-safe UI settings JSON + explicit opt-in Windows startup
+      shortcuts.py                  # M8 Win32 global hotkeys (Ctrl+Alt+A/M/S) & conflict validation
+      theme.py                      # M8 obsidian-midnight & violet QSS themes
+      qml/AiCoreStatus.qml          # M8 Qt Quick/QML AI Core status component
+      core_widget.py                # M8 animated Central AI Core orb + QML pill wrapper
+      mini_assistant.py             # M8 draggable floating mini assistant window
+      tray.py                       # M8 Windows system tray menu & controls
+      backend_bridge.py             # M8 non-blocking asyncio worker bridging GUI & M0-M7 runtime
+      main_window.py                # M8 6-workspace PySide6 desktop application
+      app.py                        # M8 desktop application launcher
+      pages/                        # Dashboard, Conversation, Tasks, Memory/Workflows, Permissions, Settings
     memory/
       __init__.py
       models.py                     # M6 MemoryRecord, EpisodicRecord, ProceduralRecord schemas
@@ -85,6 +100,7 @@ AURIX/
     test_m5_planner_and_orchestrator.py # M5 planner, validator, replanner & 10 workflows
     test_m6_memory_and_personalization.py # M6 SQLite persistence, FTS5, privacy, planner & 8 tools
     test_m7_self_learning_workflows.py # M7 observation, extraction, versioning, optimization & 12 tests
+    test_m8_desktop_ui_and_wake_word.py # M8 wake-word standby, UI pages, shortcuts, tray, mini & lifecycle
 ```
 
 ---
@@ -149,6 +165,9 @@ Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) 
 * **Self-Learning Workflow Engine (`aurix/workflows/*`, `aurix/tools/workflow_tools.py`):**
   * `start_workflow_observation`, `control_workflow_observation` — Consent-gated workflow observation with visible active indicator, pause/resume/stop controls (no audio/video recording, passwords/OTPs excluded), and validated step extraction.
   * `manage_workflows`, `run_workflow`, `improve_workflow` — Persist versioned workflows in local SQLite, suggest automation when tasks repeat (approval required), run workflows with new reusable input parameters after precondition verification, propose feedback/optimization diffs, approve updates, roll back versions, explain failures, and delete workflows.
+* **Desktop Interface, Local Wake Word & Tray (`aurix/wake_word.py`, `aurix/ui/*`):**
+  * **Desktop UI (`--gui`, `--minimized`):** PySide6 + Qt Quick/QML dark interface with animated 11-state audio-reactive AI Core orb, Dashboard, Conversation stream, Tasks monitor, Memory & Workflow managers, Permission Center, Settings page, floating mini assistant, Windows system tray, and configurable Win32 global shortcuts (`Ctrl+Alt+A`, `Ctrl+Alt+M`, `Ctrl+Alt+S`).
+  * **Local Wake Word Standby:** Local `"Hey Aurix"` WebRTC VAD multi-syllable onset cadence + cooldown + push-to-talk fallback (`Ctrl+Alt+A`) keeps cloud microphone audio completely stopped while in standby.
 * **System & Workspace Control (`aurix/tools/system_tools.py`, `aurix/actions.py`):**
   * `control_volume` — Verified Windows master volume (`get`, `set`, `up`, `down`, `mute`, `unmute`) via `pycaw`.
   * `open_folder` — Open authorized folders (`workspace`, `desktop`, `documents`, `downloads`, `pictures`, `music`, `videos`).
@@ -171,6 +190,8 @@ Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) 
 ## Usage & Local Commands
 
 ```powershell
+.\.venv\Scripts\python.exe main.py --gui
+.\.venv\Scripts\python.exe main.py --gui --minimized
 .\.venv\Scripts\python.exe main.py --duplex half_duplex
 .\.venv\Scripts\python.exe main.py --duplex auto --browser chrome
 .\.venv\Scripts\python.exe main.py --text-only

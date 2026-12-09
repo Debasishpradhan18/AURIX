@@ -20,6 +20,7 @@ from aurix.config import AurixConfig
 from aurix.controller import TaskController, TaskState
 from aurix.security import redact_secrets
 from aurix.tools.registry import ToolRegistry
+from aurix.wake_word import WakeWordEngine, build_chime_pcm_24k
 
 logger = logging.getLogger("aurix.live")
 
@@ -160,9 +161,12 @@ class LiveSessionManager:
         orchestrator: Any | None = None,
         memory_manager: Any | None = None,
         workflow_observer: Any | None = None,
+        wake_word: WakeWordEngine | None = None,
+        standby: bool = False,
         text_only: bool = False,
         client_factory: Callable[[AurixConfig], Any] | None = None,
         on_event: Callable[[LiveEvent], None] | None = None,
+        on_amplitude: Callable[[float, str], None] | None = None,
     ) -> None:
         self.config = config
         self.controller = controller
@@ -171,9 +175,12 @@ class LiveSessionManager:
         self.orchestrator = orchestrator
         self.memory_manager = memory_manager or getattr(self.registry, "memory_manager", None)
         self.workflow_observer = workflow_observer or getattr(self.registry, "workflow_observer", None)
+        self.wake_word = wake_word
+        self._standby = bool(standby)
         self.text_only = text_only
         self._client_factory = client_factory or _make_default_client
         self._on_event = on_event
+        self._on_amplitude = on_amplitude
 
         self.audio_state: AudioState = AudioState.IDLE
         self._session: Any = None
@@ -188,6 +195,34 @@ class LiveSessionManager:
         self._barge_in_buffer: deque[bytes] = deque(maxlen=3)
         self._media_playing = False
         self._closing = False
+
+    @property
+    def is_standby(self) -> bool:
+        """Return True while AURIX is in local wake-word standby (zero cloud audio streaming)."""
+        return self._standby
+
+    def enter_standby(self, reason: str = "Returned to wake-word standby.") -> None:
+        """Pause cloud audio streaming locally until wake word or push-to-talk activates."""
+        self._standby = True
+        self._pre_roll.clear()
+        self._barge_in_buffer.clear()
+        self._barge_in_frames = 0
+        if self.wake_word is not None:
+            self.wake_word.reset_window()
+        self._set_audio_state(AudioState.IDLE)
+        self._emit("standby", reason)
+
+    def wake_up(self, *, source: str = "push_to_talk") -> None:
+        """Exit standby locally, optionally play activation chime, and enable listening."""
+        self._standby = False
+        if self.wake_word is not None:
+            self.wake_word.mark_activity()
+            if self.wake_word.activation_sound_enabled and self.audio is not None and not self.text_only:
+                self.audio.enqueue_playback(build_chime_pcm_24k())
+        self.controller.clear_stop()
+        self._set_audio_state(AudioState.LISTENING)
+        self.controller.set_state(TaskState.LISTENING)
+        self._emit("wake", f"AURIX activated ({source}).")
 
     def notify_media_playback(self, playing: bool) -> None:
         """Adjust VAD strictness or mute during external media playback to reduce feedback."""
@@ -375,9 +410,42 @@ class LiveSessionManager:
                 continue
 
             if frame is None:
+                if (
+                    not self._standby
+                    and self.wake_word is not None
+                    and self.wake_word.enabled
+                    and self._server_turn_complete
+                    and not playback_active
+                    and not self._mic_streaming_active
+                    and self.wake_word.check_inactivity_expired()
+                ):
+                    self.enter_standby("Inactivity timeout reached; returned to local standby.")
+                continue
+
+            if self._on_amplitude is not None:
+                try:
+                    import numpy as np  # lightweight RMS meter
+                    samples = np.frombuffer(frame.pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                    amp = min(1.0, float(np.sqrt(np.mean(samples * samples))) * 5.0) if samples.size else 0.0
+                    self._on_amplitude(amp, "mic")
+                except Exception:
+                    pass
+
+            if self._standby:
+                # Privacy invariant: never transmit mic audio to Gemini while in standby!
+                await self._end_audio_stream_if_active(session)
+                self._pre_roll.clear()
+                self._barge_in_buffer.clear()
+                self._barge_in_frames = 0
+                if self.wake_word is not None and self.wake_word.enabled:
+                    wake_res = self.wake_word.feed_pcm_16k(frame.pcm_bytes)
+                    if wake_res.detected:
+                        self.wake_up(source=wake_res.source or "wake_word")
                 continue
 
             try:
+                if self.wake_word is not None and (frame.speech_detected or playback_active):
+                    self.wake_word.mark_activity()
                 if playback_active:
                     # Full-duplex or converged auto mode while AURIX is speaking:
                     # Suppress residual echo/noise frames; only allow confirmed user speech barge-in.

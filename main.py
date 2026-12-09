@@ -35,6 +35,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Validate configuration and local workspace without connecting to Gemini Live.",
     )
     parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the M8 futuristic PySide6 desktop application.",
+    )
+    parser.add_argument(
+        "--minimized",
+        action="store_true",
+        help="Start the desktop GUI minimized to the Windows system tray.",
+    )
+    parser.add_argument(
         "--list-devices",
         action="store_true",
         help="List available Windows microphone and speaker devices and exit.",
@@ -336,6 +346,10 @@ async def _run_async(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Synchronous CLI wrapper with clean Ctrl+C shutdown."""
     args = _parse_args(argv)
+    if args.gui:
+        from aurix.ui.app import launch_desktop_app
+
+        return launch_desktop_app(minimized=bool(args.minimized))
     try:
         return asyncio.run(_run_async(args))
     except KeyboardInterrupt:

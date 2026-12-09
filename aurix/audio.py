@@ -146,6 +146,7 @@ class AudioIO:
         noise_suppression: bool = True,
         backend: Any | None = None,
         on_error: Callable[[str], None] | None = None,
+        on_amplitude: Callable[[float, str], None] | None = None,
     ) -> None:
         self.input_sample_rate = input_sample_rate
         self.output_sample_rate = output_sample_rate
@@ -159,6 +160,7 @@ class AudioIO:
         self.speech_hold_ms = speech_hold_ms
         self._backend = backend if backend is not None else sd
         self._on_error = on_error
+        self._on_amplitude = on_amplitude
 
         self.dsp = AudioProcessorPipeline(
             input_sample_rate=input_sample_rate,
@@ -298,6 +300,15 @@ class AudioIO:
 
         pcm_out = bytes(collected)
         self.dsp.push_playback_reference(pcm_out)
+        if self._on_amplitude is not None:
+            try:
+                import numpy as np  # local fast reference
+                samples = np.frombuffer(pcm_out, dtype=np.int16)
+                if samples.size:
+                    rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
+                    self._on_amplitude(min(1.0, rms * 4.5), "speaker")
+            except Exception:
+                pass
         outdata[:] = pcm_out
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:

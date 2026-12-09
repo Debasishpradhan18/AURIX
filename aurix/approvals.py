@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from aurix.planner.task_models import PlanStep, RiskLevel
+if TYPE_CHECKING:
+    from aurix.planner.task_models import PlanStep, RiskLevel
 
 
 _HIGH_RISK_TERMS = (
