@@ -14,6 +14,7 @@ from aurix.tools.desktop_interaction import DesktopInteractionController
 from aurix.tools.document_tools import DocumentController
 from aurix.tools.memory_tools import MemoryToolController
 from aurix.tools.registry import ToolParam, ToolRegistry, ToolSpec
+from aurix.tools.recovery_tools import RecoveryToolController
 from aurix.tools.system_tools import SystemController
 from aurix.tools.windows_apps import WindowsAppManager
 from aurix.tools.workflow_tools import WorkflowToolController
@@ -21,6 +22,12 @@ from aurix.tools.youtube_tools import YouTubeMediaController
 from aurix.vision.analyzer import VisualAnalyzer
 from aurix.vision.screen_capture import ScreenCaptureEngine
 from aurix.vision.ui_recognition import UIRecognitionEngine
+from aurix.recovery import (
+    CheckpointManager,
+    RecoveryMemoryStore,
+    RecoveryPlanner,
+    SystemHealthMonitor,
+)
 from aurix.workflows import (
     WorkflowExecutionEngine,
     WorkflowExtractor,
@@ -989,6 +996,87 @@ def attach_workflow_tools(
                 ToolParam("confirmed", "boolean", "Must be true to activate a new version (action='approve').", required=False),
             ),
             handler=ctrl.improve_workflow,
+            timeout_seconds=15.0,
+        )
+    )
+    return ctrl
+
+
+def attach_recovery_tools(
+    registry: ToolRegistry,
+    orchestrator: Any,
+    *,
+    db_path: Path,
+    workspace_dir: Path,
+    allowed_dirs: tuple[Path, ...] = (),
+    secrets_to_redact: tuple[str, ...] = (),
+    audio_probe: Any | None = None,
+    live_probe: Any | None = None,
+) -> RecoveryToolController:
+    """Register M9 self-correction, checkpoint rollback, recovery memory, and health tools."""
+    rec_mem = RecoveryMemoryStore(db_path, secrets_to_redact=secrets_to_redact)
+    cp_mgr = CheckpointManager(workspace_dir, allowed_dirs=allowed_dirs)
+    health_mon = SystemHealthMonitor(
+        workspace_dir=workspace_dir,
+        audio_probe=audio_probe,
+        db_probe=lambda: bool(rec_mem._conn is not None),
+        live_probe=live_probe,
+    )
+    orchestrator.recovery_memory = rec_mem
+    orchestrator.checkpoint_manager = cp_mgr
+    orchestrator.health_monitor = health_mon
+    orchestrator.recovery_planner = RecoveryPlanner(
+        registry,
+        orchestrator.validator,
+        base_replanner=orchestrator.replanner,
+        recovery_memory=rec_mem,
+    )
+
+    registry.recovery_memory = rec_mem  # type: ignore[attr-defined]
+    registry.checkpoint_manager = cp_mgr  # type: ignore[attr-defined]
+    registry.health_monitor = health_mon  # type: ignore[attr-defined]
+    registry.register_closer(rec_mem.close)
+
+    ctrl = RecoveryToolController(
+        health_monitor=health_mon,
+        checkpoint_manager=cp_mgr,
+        recovery_memory=rec_mem,
+        context=orchestrator.context,
+    )
+    registry.register(
+        ToolSpec(
+            name="get_system_health",
+            description="Check current CPU, RAM, disk space, database, audio, and live connection health.",
+            params=(),
+            handler=ctrl.get_system_health,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="inspect_recovery_history",
+            description="Inspect recent task failure root causes, recovery strategies, and outcomes.",
+            params=(
+                ToolParam("limit", "integer", "Maximum recovery events to return (1-100).", required=False),
+            ),
+            handler=ctrl.inspect_recovery_history,
+            timeout_seconds=10.0,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rollback_task_checkpoint",
+            description=(
+                "Safely roll back the active task to its latest verified checkpoint inside authorized folders. "
+                "Removing newly created files requires confirmed=true."
+            ),
+            params=(
+                ToolParam("checkpoint_id", "string", "Optional specific checkpoint ID.", required=False),
+                ToolParam("remove_created_outputs", "boolean", "Remove partial outputs created after checkpoint.", required=False),
+                ToolParam("confirmed", "boolean", "Must be true if remove_created_outputs=true.", required=False),
+            ),
+            handler=ctrl.rollback_task_checkpoint,
+            risk_level="medium",
             timeout_seconds=15.0,
         )
     )

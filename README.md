@@ -1,6 +1,6 @@
-# AURIX — Windows Desktop Voice Agent (M8 Wake Word & Futuristic Desktop Interface)
+# AURIX — Windows Desktop Voice Agent (M9 Self-Correction & Error Recovery)
 
-**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), local wake-word standby, a PySide6 + Qt Quick/QML futuristic desktop interface (`PySide6`), Playwright browser automation, document/spreadsheet/presentation tooling, an autonomous M5 planning/verification/replanning engine, M6 persistent SQLite + FTS5 memory, and an M7 self-learning, versioned workflow engine.
+**AURIX** (*Advanced Unified Reasoning & Intelligent eXecution*) is a voice-first Windows desktop agent powered by the Gemini Live API (`google-genai`), Gemini multimodal vision (`gemini-2.5-flash`), Windows UI Automation (`uiautomation`), `mss`, `sounddevice`, real-time audio DSP (`numpy`, `webrtcvad-wheels`), local wake-word standby, a PySide6 + Qt Quick/QML futuristic desktop interface (`PySide6`), Playwright browser automation, document/spreadsheet/presentation tooling, an autonomous M5 planning/verification/replanning engine, M6 persistent SQLite + FTS5 memory, an M7 self-learning versioned workflow engine, and M9 self-correction (failure detection, root-cause analysis, bounded retry & recovery memory, checkpoints, and system health monitoring).
 
 ---
 
@@ -73,6 +73,15 @@ AURIX/
       store.py                      # M7.4 Versioned SQLite workflow repository & audit logs
       learner.py                    # M7.5/M7.6 Repetition detection & approval-gated improvements
       executor.py                   # M7.5 Parameterized workflow execution via M5 validator/orchestrator
+    recovery/
+      __init__.py
+      models.py                     # M9 FailureSignal, RootCauseReport, RecoveryPlan & HealthSnapshot
+      detector.py                   # M9.1 Failure detection & policy-violation separation
+      rca.py                        # M9.2 Root cause analysis & resource correlation
+      planner.py                    # M9.3/M9.4 Bounded retry & alternative tool selection
+      checkpoints.py                # M9.5 Task checkpoints & authorized file rollback
+      health.py                     # M9.6 CPU, RAM, disk, audio, DB & live health monitor
+      memory.py                     # M9.7 Secret-scrubbed SQLite recovery memory store
     tools/
       __init__.py
       registry.py                   # Modular schema-driven ToolRegistry for Gemini Live
@@ -84,7 +93,8 @@ AURIX/
       document_tools.py             # M5/M7 document reading/creation, PPTX decks & CSV/XLSX analysis + charts
       memory_tools.py               # M6 async voice tools for memory recall, storage & history
       workflow_tools.py             # M7 async voice tools for workflow observation, running & versioning
-      builtin.py                    # Default M7 tool registration factory (39 tools total)
+      recovery_tools.py             # M9 async voice tools for health checks, recovery log & rollback
+      builtin.py                    # Default M9 tool registration factory (42 tools total)
   tests/
     test_actions.py                 # Core local action & boundary checks
     test_controller.py              # Policy, idempotency, timeouts, cancellation tests
@@ -101,6 +111,7 @@ AURIX/
     test_m6_memory_and_personalization.py # M6 SQLite persistence, FTS5, privacy, planner & 8 tools
     test_m7_self_learning_workflows.py # M7 observation, extraction, versioning, optimization & 12 tests
     test_m8_desktop_ui_and_wake_word.py # M8 wake-word standby, UI pages, shortcuts, tray, mini & lifecycle
+    test_m9_self_correction_and_recovery.py # M9 RCA, bounded retry, checkpoints, health & recovery memory
 ```
 
 ---
@@ -136,7 +147,7 @@ Copy-Item .env.example .env
 
 ---
 
-## Capabilities (39 Registered Tools)
+## Capabilities (42 Registered Tools)
 
 Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) with schema and policy validation:
 
@@ -168,6 +179,8 @@ Gemini selects tools dynamically from `ToolRegistry` (`aurix/tools/builtin.py`) 
 * **Desktop Interface, Local Wake Word & Tray (`aurix/wake_word.py`, `aurix/ui/*`):**
   * **Desktop UI (`--gui`, `--minimized`):** PySide6 + Qt Quick/QML dark interface with animated 11-state audio-reactive AI Core orb, Dashboard, Conversation stream, Tasks monitor, Memory & Workflow managers, Permission Center, Settings page, floating mini assistant, Windows system tray, and configurable Win32 global shortcuts (`Ctrl+Alt+A`, `Ctrl+Alt+M`, `Ctrl+Alt+S`).
   * **Local Wake Word Standby:** Local `"Hey Aurix"` WebRTC VAD multi-syllable onset cadence + cooldown + push-to-talk fallback (`Ctrl+Alt+A`) keeps cloud microphone audio completely stopped while in standby.
+* **Self-Correction, Health & Recovery (`aurix/recovery/*`, `aurix/tools/recovery_tools.py`):**
+  * `get_system_health`, `inspect_recovery_history`, `rollback_task_checkpoint` — Failure detection (`FailureDetector`), root-cause analysis (`RootCauseAnalyzer`), bounded backoff retry & alternative validated tool selection (`RecoveryPlanner`), authorized file checkpoints & verified rollback (`CheckpointManager`), CPU/RAM/disk/DB/audio/live health checks (`SystemHealthMonitor`), and SQLite recovery memory (`RecoveryMemoryStore`).
 * **System & Workspace Control (`aurix/tools/system_tools.py`, `aurix/actions.py`):**
   * `control_volume` — Verified Windows master volume (`get`, `set`, `up`, `down`, `mute`, `unmute`) via `pycaw`.
   * `open_folder` — Open authorized folders (`workspace`, `desktop`, `documents`, `downloads`, `pictures`, `music`, `videos`).

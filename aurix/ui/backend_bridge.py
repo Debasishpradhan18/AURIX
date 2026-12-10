@@ -25,6 +25,7 @@ from aurix.orchestrator import OrchestrationEngine, OrchestratorState, ProgressU
 from aurix.planner import IntentAnalyzer, TaskPlanner
 from aurix.tools.builtin import (
     attach_orchestrator_tools,
+    attach_recovery_tools,
     attach_workflow_tools,
     create_default_registry,
 )
@@ -117,6 +118,16 @@ class AurixBackendHost:
             memory_manager=self.memory_manager,
             secrets_to_redact=(self.config.api_key,) if self.config.api_key else (),
             on_indicator=self._on_workflow_indicator,
+        )
+        self.recovery_controller = attach_recovery_tools(
+            self.registry,
+            self.orchestrator,
+            db_path=wf_db_path,
+            workspace_dir=self.config.workspace_dir,
+            allowed_dirs=tuple(self.config.allowed_dirs),
+            secrets_to_redact=(self.config.api_key,) if self.config.api_key else (),
+            audio_probe=lambda: (True if self.headless_no_live else (self.audio is not None and self.audio.is_running)),
+            live_probe=lambda: bool(self.connected),
         )
         self.workflow_observer = self.workflow_controller.observer
         self.workflow_store = self.workflow_controller.store
@@ -544,6 +555,7 @@ class AurixBackendHost:
             else 0
         )
         wf_list = self.workflow_store.list_workflows(limit=100)
+        health = self.recovery_controller.health_monitor.check()
 
         return {
             "core_state": core_state,
@@ -559,6 +571,8 @@ class AurixBackendHost:
             "cpu_percent": cpu_pct,
             "ram_percent": ram_pct,
             "app_ram_mb": ram_mb,
+            "health_status": health.status,
+            "health_warnings": health.warnings,
             "session_id": self.session_id,
             "uptime_seconds": int(time.monotonic() - self.started_monotonic),
             "tool_count": len(self.registry.tool_names),

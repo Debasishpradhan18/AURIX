@@ -16,7 +16,12 @@ from aurix.orchestrator.engine import OrchestrationEngine
 from aurix.orchestrator.state import ProgressUpdate
 from aurix.planner.intent import IntentAnalyzer
 from aurix.planner.planner import TaskPlanner
-from aurix.tools.builtin import attach_orchestrator_tools, attach_workflow_tools, create_default_registry
+from aurix.tools.builtin import (
+    attach_orchestrator_tools,
+    attach_recovery_tools,
+    attach_workflow_tools,
+    create_default_registry,
+)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -250,6 +255,14 @@ async def _run_async(args: argparse.Namespace) -> int:
         secrets_to_redact=(config.api_key,) if config.api_key else (),
         on_indicator=_on_wf_indicator,
     )
+    attach_recovery_tools(
+        registry,
+        orchestrator,
+        db_path=wf_db_path,
+        workspace_dir=config.workspace_dir,
+        allowed_dirs=tuple(config.allowed_dirs),
+        secrets_to_redact=(config.api_key,) if config.api_key else (),
+    )
 
     if args.check:
         errors = config.validate_for_live()
@@ -297,7 +310,7 @@ async def _run_async(args: argparse.Namespace) -> int:
     )
     manager_ref["manager"] = manager
 
-    print(f"AURIX M7 starting with {len(registry.tool_names)} registered tools.")
+    print(f"AURIX M9 starting with {len(registry.tool_names)} registered tools.")
     if not args.text_only:
         print(
             f"Audio mode: {config.duplex_mode} | Browser: {config.browser_preference} | "
