@@ -37,7 +37,7 @@ class StepExecutor:
             )
 
         resolved_args = context.resolve_args(step.tool_args)
-        if step.approved and "confirmed" not in resolved_args:
+        if step.approved and not resolved_args.get("confirmed"):
             spec = self.controller.registry.get(step.tool_name) if self.controller.registry else None
             if spec is not None and any(p.name == "confirmed" for p in spec.params):
                 resolved_args["confirmed"] = True

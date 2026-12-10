@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import ctypes
 import sys
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -23,12 +24,16 @@ from PySide6.QtWidgets import (
 from aurix.ui.backend_bridge import AurixBackendHost
 from aurix.ui.mini_assistant import MiniAssistantWindow
 from aurix.ui.pages import (
+    AboutPage,
+    ActivityHistoryPage,
     ConversationPage,
     DashboardPage,
-    MemoryWorkflowPage,
+    MemoryManagerPage,
     PermissionsPage,
     SettingsPage,
+    SystemHealthPage,
     TasksPage,
+    WorkflowManagerPage,
 )
 from aurix.ui.settings_store import UiSettings, save_ui_settings
 from aurix.ui.shortcuts import WM_HOTKEY, Win32GlobalHotkeyBridge
@@ -72,8 +77,30 @@ class _Win32HotkeyEventFilter(QAbstractNativeEventFilter):
         return False, 0
 
 
+class _LegacyMemoryWorkflowFacade:
+    """Backward-compatible facade mapping M8 tests to M10's split Memory & Workflow pages."""
+
+    def __init__(self, memory_page: MemoryManagerPage, workflow_page: WorkflowManagerPage) -> None:
+        self._mem = memory_page
+        self._wf = workflow_page
+
+    @property
+    def mem_table(self):
+        return self._mem.mem_table
+
+    @property
+    def wf_table(self):
+        return self._wf.wf_table
+
+    def refresh_memory_view(self) -> None:
+        self._mem.refresh_memory_view()
+
+    def refresh_workflow_view(self, snap: dict) -> None:
+        self._wf.refresh_workflow_view(snap)
+
+
 class AurixMainWindow(QMainWindow):
-    """Primary futuristic dark AURIX desktop window with tray, hotkeys, and 6 workspaces."""
+    """Primary futuristic dark AURIX 1.0 desktop window with tray, mini assistant, and 10 workspaces."""
 
     def __init__(self, backend: AurixBackendHost) -> None:
         super().__init__()
@@ -81,9 +108,12 @@ class AurixMainWindow(QMainWindow):
         self._allow_close_exit = False
         self._nav_buttons: list[QPushButton] = []
 
-        self.setWindowTitle("AURIX — Advanced Unified Reasoning & Intelligent eXecution")
-        self.setMinimumSize(1080, 720)
-        self.resize(1240, 800)
+        self.setWindowTitle("AURIX AI 1.0 — Advanced Unified Reasoning & Intelligent eXecution")
+        icon_path = Path(__file__).resolve().parent / "assets" / "AURIX.ico"
+        if icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        self.setMinimumSize(1120, 740)
+        self.resize(1280, 820)
 
         root = QWidget()
         root.setObjectName("AurixRoot")
@@ -112,17 +142,26 @@ class AurixMainWindow(QMainWindow):
         self.page_dashboard = DashboardPage()
         self.page_conversation = ConversationPage()
         self.page_tasks = TasksPage()
-        self.page_memory_wf = MemoryWorkflowPage(backend)
+        self.page_memory = MemoryManagerPage(backend)
+        self.page_workflows = WorkflowManagerPage(backend)
+        self.page_memory_wf = _LegacyMemoryWorkflowFacade(self.page_memory, self.page_workflows)
         self.page_permissions = PermissionsPage()
+        self.page_health = SystemHealthPage(backend)
+        self.page_history = ActivityHistoryPage(backend)
         self.page_settings = SettingsPage(backend)
+        self.page_about = AboutPage(backend)
 
         pages = [
             ("Dashboard", self.page_dashboard),
-            ("Conversation", self.page_conversation),
-            ("Tasks && Plans", self.page_tasks),
-            ("Memory && Workflows", self.page_memory_wf),
+            ("AI Assistant", self.page_conversation),
+            ("Task Manager", self.page_tasks),
+            ("Memory Manager", self.page_memory),
+            ("Workflow Manager", self.page_workflows),
             ("Permission Center", self.page_permissions),
+            ("System Health", self.page_health),
+            ("Activity History", self.page_history),
             ("Settings", self.page_settings),
+            ("About AURIX", self.page_about),
         ]
         for idx, (label, widget) in enumerate(pages):
             self.stack.addWidget(widget)
@@ -154,14 +193,15 @@ class AurixMainWindow(QMainWindow):
         ps_lay.setContentsMargins(16, 6, 16, 6)
         ps_lay.setSpacing(14)
 
+        self.ind_mode = QLabel("MODE: STANDBY / OFFLINE")
         self.ind_mic = QLabel("MIC: STANDBY")
         self.ind_screen = QLabel("SCREEN: OFF")
         self.ind_obs = QLabel("WORKFLOW OBS: OFF")
         self.ind_approvals = QPushButton("Approvals: 0")
         self.ind_approvals.setFlat(True)
-        self.ind_approvals.clicked.connect(lambda: self.switch_page(4))
+        self.ind_approvals.clicked.connect(lambda: self.switch_page(5))
 
-        for lbl in (self.ind_mic, self.ind_screen, self.ind_obs):
+        for lbl in (self.ind_mode, self.ind_mic, self.ind_screen, self.ind_obs):
             lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #8FA3C7;")
             ps_lay.addWidget(lbl)
         ps_lay.addStretch(1)
@@ -219,10 +259,10 @@ class AurixMainWindow(QMainWindow):
         self.page_tasks.retry_requested.connect(lambda: self.backend.submit_coro(self.backend.orchestrator.try_another_way()))
         self.page_tasks.cancel_requested.connect(lambda: self.backend.orchestrator.cancel_task())
 
-        self.page_memory_wf.memory_toggled.connect(self._on_memory_toggle)
-        self.page_memory_wf.private_session_toggled.connect(self._on_private_toggle)
-        self.page_memory_wf.retention_changed.connect(self._on_retention_change)
-        self.page_memory_wf.run_workflow_requested.connect(self._on_run_workflow)
+        self.page_memory.memory_toggled.connect(self._on_memory_toggle)
+        self.page_memory.private_session_toggled.connect(self._on_private_toggle)
+        self.page_memory.retention_changed.connect(self._on_retention_change)
+        self.page_workflows.run_workflow_requested.connect(self._on_run_workflow)
 
         self.page_permissions.decision_made.connect(self._on_permission_decision)
         self.page_settings.settings_saved.connect(self._apply_settings_visuals)
@@ -247,8 +287,13 @@ class AurixMainWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if index == 3:
-            self.page_memory_wf.refresh_memory_view()
-            self.page_memory_wf.refresh_workflow_view(self.backend.build_dashboard_snapshot())
+            self.page_memory.refresh_memory_view()
+        elif index == 4:
+            self.page_workflows.refresh_workflow_view(self.backend.build_dashboard_snapshot())
+        elif index == 6:
+            self.page_health.refresh_health(self.backend.build_dashboard_snapshot())
+        elif index == 7:
+            self.page_history.refresh_history(self.backend.build_dashboard_snapshot())
 
     def _apply_settings_visuals(self, settings: UiSettings) -> None:
         app = QApplication.instance()
@@ -359,7 +404,7 @@ class AurixMainWindow(QMainWindow):
             return
         if kind == "approval_requested" and self.backend.settings.notifications_enabled:
             self.tray.showMessage("AURIX Approval Required", _msg[:140])
-            self.switch_page(4)
+            self.switch_page(5)
         self.refresh_all()
 
     def refresh_all(self) -> None:
@@ -368,12 +413,25 @@ class AurixMainWindow(QMainWindow):
         self.page_conversation.refresh_messages(list(self.backend.messages), snap)
         self.page_tasks.update_plan(snap.get("active_plan"))
         self.page_permissions.refresh_approvals(self.backend.pending_approvals)
-        if self.stack.currentIndex() == 3:
-            self.page_memory_wf.refresh_memory_view()
-            self.page_memory_wf.refresh_workflow_view(snap)
+        cur = self.stack.currentIndex()
+        if cur == 3:
+            self.page_memory.refresh_memory_view()
+        elif cur == 4:
+            self.page_workflows.refresh_workflow_view(snap)
+        elif cur == 6:
+            self.page_health.refresh_health(snap)
+        elif cur == 7:
+            self.page_history.refresh_history(snap)
         if self.mini_window.isVisible():
             self.mini_window.update_snapshot(snap)
 
+        mode_txt = str(snap.get("operating_mode", "OFFLINE (Local Only)")).upper()
+        self.ind_mode.setText(f"MODE: {mode_txt}")
+        self.ind_mode.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #10B981;"
+            if snap.get("connected") and not snap.get("offline_mode")
+            else "font-size: 11px; font-weight: 700; color: #F59E0B;"
+        )
         self.ind_mic.setText(f"MIC: {str(snap['mic_status']).upper()}")
         if snap.get("screen_capture_active"):
             self.ind_screen.setText("SCREEN: ACTIVE")

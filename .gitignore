@@ -2,5 +2,14 @@
 __pycache__/
 *.py[cod]
 .env
+.env.*
+!.env.example
 workspace/
 *.log
+*.db
+build/
+dist/
+installer/
+*.spec
+.aurix_checkpoints/
+packaging/version_info.txt

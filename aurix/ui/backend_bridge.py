@@ -19,6 +19,7 @@ from aurix.actions import ActionExecutor
 from aurix.audio import AudioIO, AudioState
 from aurix.config import AurixConfig
 from aurix.controller import TaskController, TaskState
+from aurix.diagnostics import install_crash_handler
 from aurix.live import LiveEvent, LiveSessionManager
 from aurix.memory import TaskContextManager
 from aurix.orchestrator import OrchestrationEngine, OrchestratorState, ProgressUpdate
@@ -79,6 +80,10 @@ class AurixBackendHost:
         self._audio_factory = audio_factory
         self.headless_no_live = headless_no_live
         self.bus = UiEventBus()
+        self.crash_reports_dir = install_crash_handler(
+            self.config.workspace_dir,
+            secrets_to_redact=(self.config.api_key,) if self.config.api_key else (),
+        )
 
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         self.started_monotonic = time.monotonic()
@@ -257,6 +262,15 @@ class AurixBackendHost:
     async def connect_live_async(self, *, text_only: bool = False) -> None:
         if self._live_task is not None and not self._live_task.done():
             return
+        if self.settings.offline_mode:
+            self.connected = False
+            self.last_error = ""
+            self.bus.emit(
+                "status",
+                "Offline Mode active: Gemini Live cloud connection paused; local tools remain ready.",
+            )
+            self.bus.emit("snapshot", "")
+            return
         errors = self.config.validate_for_live()
         if errors:
             self.last_error = " ".join(errors)
@@ -380,28 +394,91 @@ class AurixBackendHost:
         self.bus.emit("stop", "Emergency stop triggered locally.")
         return "Emergency stop executed."
 
-    def send_user_message(self, text: str) -> None:
+    @staticmethod
+    def _is_cloud_only_request(cleaned: str, analysis: Any) -> bool:
+        """Return True if the request depends on cloud AI/internet when running offline."""
+        if getattr(analysis, "control_action", None) is not None:
+            return False
+        cat = str(getattr(analysis, "category", ""))
+        if cat in {"web_research", "media_playback", "screen_vision", "messaging_draft"}:
+            return True
+        if cat == "general_assistant":
+            lowered = cleaned.lower()
+            local_markers = (
+                "remember",
+                "recall",
+                "memory",
+                "memories",
+                "preference",
+                "forget",
+                "history",
+                "workflow",
+                "health",
+                "checkpoint",
+                "rollback",
+                "stats",
+                "cpu",
+                "ram",
+                "time",
+                "open ",
+                "close ",
+                "switch ",
+                "excel",
+                "spreadsheet",
+                "organize",
+                "document",
+                "presentation",
+                "slides",
+                "note",
+                "calculator",
+                "notepad",
+                "volume",
+            )
+            return not any(m in lowered for m in local_markers)
+        return False
+
+    def send_user_message(self, text: str) -> Any:
         """Send chat text either through Live session (if connected) or autonomous orchestrator."""
         cleaned = text.strip()
         if not cleaned:
-            return
+            return None
         from aurix.memory.models import utc_now_iso
 
         self.messages.append(ChatMessageItem(role="user", text=cleaned, timestamp=utc_now_iso()))
         self.bus.emit("chat", cleaned, role="user")
 
         if self._loop is None:
-            return
+            return None
 
         async def _dispatch() -> None:
-            if self.live is not None and self.connected and self.live._session is not None:
+            if not self.settings.offline_mode and self.live is not None and self.connected and self.live._session is not None:
                 sent = await self.live.send_text(cleaned)
                 if sent:
                     return
+
+            if self.settings.offline_mode or (not self.connected and not self.headless_no_live):
+                cur_plan = self.orchestrator.context.active_plan
+                analysis = self.orchestrator.intent_analyzer.analyze(
+                    cleaned,
+                    active_objective=cur_plan.objective if cur_plan is not None else None,
+                )
+                if self._is_cloud_only_request(cleaned, analysis):
+                    msg = (
+                        "AURIX is currently in Offline Mode (no active Gemini Live cloud connection). "
+                        "Cloud reasoning, web research, YouTube playback, and multimodal screen vision are unavailable offline. "
+                        "Available offline capabilities: local app launch/window control, authorized file/folder/spreadsheet/document tools, "
+                        "M6 local SQLite memory, M9 system health & checkpoints, and local saved workflows."
+                    )
+                    self.latest_reply = msg
+                    self.messages.append(ChatMessageItem(role="assistant", text=msg, timestamp=utc_now_iso()))
+                    self.bus.emit("chat", msg, role="assistant")
+                    self.bus.emit("snapshot", "")
+                    return
+
             outcome = await self.orchestrator.handle_instruction(cleaned)
             self._handle_orchestration_outcome(outcome)
 
-        self.submit_coro(_dispatch())
+        return self.submit_coro(_dispatch())
 
     def new_conversation(self) -> None:
         self.messages.clear()
@@ -549,22 +626,45 @@ class AurixBackendHost:
                 pass
 
         active_plan = self.orchestrator.context.active_plan
-        mem_count = (
-            len(self.memory_manager.list_memories(limit=200))
-            if (self.memory_manager is not None and self.settings.memory_enabled and not self.settings.private_session)
-            else 0
-        )
-        wf_list = self.workflow_store.list_workflows(limit=100)
+        mem_count = 0
+        wf_list: list[Any] = []
+        recovery_events: list[dict[str, Any]] = []
+        recent_episodes: list[dict[str, Any]] = []
+        if not self._closing:
+            try:
+                if self.memory_manager is not None and self.settings.memory_enabled and not self.settings.private_session:
+                    mem_count = len(self.memory_manager.list_memories(limit=200))
+                if self.memory_manager is not None:
+                    recent_episodes = self.memory_manager.get_task_history(limit=25)
+                wf_list = self.workflow_store.list_workflows(limit=100)
+                recovery_events = self.recovery_controller.recovery_memory.list_recent_events(limit=25)
+            except Exception:
+                pass
         health = self.recovery_controller.health_monitor.check()
+        operating_mode = (
+            "OFFLINE (Local Only)"
+            if (self.settings.offline_mode or not self.connected)
+            else "ONLINE (Gemini Live)"
+        )
 
         return {
             "core_state": core_state,
             "connected": self.connected,
+            "offline_mode": bool(self.settings.offline_mode),
+            "operating_mode": operating_mode,
             "standby": standby,
             "muted": muted,
             "amplitude": self.current_amplitude,
             "mic_status": "Muted" if muted else ("Local Standby (Not Streaming)" if standby else "Active"),
-            "connection_status": "Connected (Gemini Live)" if self.connected else (f"Error: {self.last_error}" if self.last_error else "Standby / Offline"),
+            "connection_status": (
+                "Offline Mode (Local Only)"
+                if self.settings.offline_mode
+                else (
+                    "Connected (Gemini Live)"
+                    if self.connected
+                    else (f"Offline / Error: {self.last_error}" if self.last_error else "Standby / Offline")
+                )
+            ),
             "active_plan": active_plan.to_dict() if active_plan else None,
             "completed_tasks": list(self.recent_completed_tasks)[:6],
             "failed_tasks": list(self.recent_failed_tasks)[:6],
@@ -573,6 +673,10 @@ class AurixBackendHost:
             "app_ram_mb": ram_mb,
             "health_status": health.status,
             "health_warnings": health.warnings,
+            "health_details": health.to_dict(),
+            "recovery_events": recovery_events,
+            "recent_episodes": recent_episodes,
+            "checkpoint_count": len(getattr(self.recovery_controller.checkpoint_manager, "_checkpoints", {})),
             "session_id": self.session_id,
             "uptime_seconds": int(time.monotonic() - self.started_monotonic),
             "tool_count": len(self.registry.tool_names),
@@ -586,6 +690,7 @@ class AurixBackendHost:
             "pending_approval_count": len(self.pending_approvals),
             "latest_reply": self.latest_reply,
             "last_error": self.last_error,
+            "crash_reports_dir": str(self.crash_reports_dir),
         }
 
     def update_and_save_settings(self, new_settings: UiSettings) -> list[str]:
@@ -608,6 +713,12 @@ class AurixBackendHost:
         self.wake_word.set_sensitivity(new_settings.wake_word_sensitivity)
         self.wake_word.activation_sound_enabled = bool(new_settings.activation_sound_enabled)
         self.wake_word.inactivity_timeout_seconds = max(5.0, float(new_settings.inactivity_timeout_seconds))
+        if new_settings.offline_mode and self.live is not None:
+            try:
+                self.live.request_shutdown()
+            except Exception:
+                pass
+            self.connected = False
         save_ui_settings(self.settings_path, new_settings)
         self.bus.emit("settings_updated", "Settings saved.")
         return []

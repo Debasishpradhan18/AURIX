@@ -62,6 +62,8 @@ class UiSettings:
     mini_x: int = -1
     mini_y: int = -1
     minimize_to_tray: bool = True
+    offline_mode: bool = False
+    first_launch_completed: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -130,3 +132,26 @@ def set_windows_startup(
             return True, "Windows startup disabled."
     except OSError as exc:
         return False, f"Failed to update Windows startup setting: {exc}"
+
+
+def save_env_api_key(env_path: Path, api_key: str) -> Path:
+    """Safely update or write GEMINI_API_KEY inside a local .env file without touching other lines."""
+    cleaned = api_key.strip()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if env_path.is_file():
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    new_lines: list[str] = []
+    replaced = False
+    for line in lines:
+        if line.strip().startswith("GEMINI_API_KEY="):
+            new_lines.append(f"GEMINI_API_KEY={cleaned}")
+            replaced = True
+        else:
+            new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"GEMINI_API_KEY={cleaned}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.environ["GEMINI_API_KEY"] = cleaned
+    return env_path

@@ -103,6 +103,8 @@ class SettingsPage(QWidget):
         # System, Tray, Theme, Animation
         self.chk_startup = QCheckBox("Launch AURIX at Windows sign-in (explicit opt-in only)")
         self.chk_startup.setChecked(backend.settings.startup_enabled)
+        self.chk_offline = QCheckBox("Offline Mode (local apps, files, memory & health only; pause cloud AI)")
+        self.chk_offline.setChecked(backend.settings.offline_mode)
         self.chk_notif = QCheckBox("Enable desktop notifications")
         self.chk_notif.setChecked(backend.settings.notifications_enabled)
         self.chk_tray = QCheckBox("Minimize to Windows system tray on close")
@@ -138,6 +140,7 @@ class SettingsPage(QWidget):
         form.addRow("Persistent Memory:", self.chk_mem)
         form.addRow("Retention Days:", self.spn_ret)
         form.addRow("Workflow Observation:", self.chk_wf)
+        form.addRow("Operating Mode:", self.chk_offline)
         form.addRow("Windows Startup:", self.chk_startup)
         form.addRow("Notifications:", self.chk_notif)
         form.addRow("Tray Behavior:", self.chk_tray)
@@ -198,6 +201,8 @@ class SettingsPage(QWidget):
             mini_x=self.backend.settings.mini_x,
             mini_y=self.backend.settings.mini_y,
             minimize_to_tray=self.chk_tray.isChecked(),
+            offline_mode=self.chk_offline.isChecked(),
+            first_launch_completed=self.backend.settings.first_launch_completed,
         )
         errors = self.backend.update_and_save_settings(s)
         if errors:

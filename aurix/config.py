@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import sys
 from typing import Literal
 
 try:
@@ -76,6 +77,24 @@ DEFAULT_SYSTEM_INSTRUCTION = (
 )
 
 _PLACEHOLDER_KEYS = frozenset({"", "your_gemini_api_key_here", "REPLACE_ME", "YOUR_API_KEY"})
+
+
+def default_user_data_dir() -> Path:
+    """Return %LocalAppData%\\AURIX when running packaged or outside a dev repo."""
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        return Path(local_app) / "AURIX"
+    return Path.home() / ".aurix"
+
+
+def resolve_default_env_path() -> Path:
+    """Resolve the active .env path without ever packaging developer secrets."""
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.is_file():
+        return cwd_env
+    if getattr(sys, "frozen", False):
+        return default_user_data_dir() / ".env"
+    return cwd_env
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -150,12 +169,19 @@ class AurixConfig:
     def from_env(cls, env_path: Path | None = None, *, load_file: bool = True) -> "AurixConfig":
         """Build configuration from .env (if present) and environment variables."""
         if load_file:
-            if env_path is not None:
-                load_dotenv(dotenv_path=env_path, override=False)
-            else:
+            target_env = env_path if env_path is not None else resolve_default_env_path()
+            if target_env.is_file():
+                load_dotenv(dotenv_path=target_env, override=False)
+            elif env_path is None:
                 load_dotenv(override=False)
 
-        workspace_raw = os.environ.get("AURIX_WORKSPACE", "workspace").strip() or "workspace"
+        env_ws = os.environ.get("AURIX_WORKSPACE", "").strip()
+        if env_ws:
+            workspace_raw = env_ws
+        elif getattr(sys, "frozen", False):
+            workspace_raw = str(default_user_data_dir() / "workspace")
+        else:
+            workspace_raw = "workspace"
         model_raw = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live").strip() or "gemini-4-live"
         vision_model_raw = os.environ.get("GEMINI_VISION_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
         api_version_raw = os.environ.get("GEMINI_API_VERSION", "v1beta").strip() or "v1beta"
